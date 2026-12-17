@@ -13,6 +13,6 @@
     "didcomm": "0.4.1"
   },
   "scripts": {
-    "test": "tsc && cargo build --locked --manifest-path probe/Cargo.toml && WRANGLER_LOG_PATH=dist/logs/ WRANGLER_HIDE_BANNER=true wrangler deploy -e staging --dry-run --outdir dist && node probe/run.mjs"
+    "test": "tsc && cargo build --locked --manifest-path probe/Cargo.toml && WRANGLER_LOG_PATH=dist/logs/ WRANGLER_HIDE_BANNER=true wrangler deploy -e staging --dry-run --outdir dist && node probe/run.mjs && node probe/run.mjs --agent"
   }
 }

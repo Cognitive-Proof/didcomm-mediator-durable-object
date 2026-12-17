@@ -3,7 +3,10 @@ name="wallet-probe"
 version="0.1.0"
 edition="2021"
 [dependencies]
-owt-didcomm={path="../../Open_Wallet_Tauri/crates/owt-didcomm"}
-serde_json="1"
-base64="0.22"
-rand_core={version="0.6",features=["getrandom"]}
+owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "6a0bd3916a325eee54da03e7287a01bba8ab6fc4" }
+owt-agent = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "6a0bd3916a325eee54da03e7287a01bba8ab6fc4" }
+tokio = { version = "1", features = ["full"] }
+axum = "0.8"
+serde_json = "1"
+base64 = "0.22"
+rand_core = { version = "0.6", features = ["getrandom"] }

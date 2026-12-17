@@ -1,7 +1,6 @@
-#[allow(dead_code)]
-#[path = "../../../Open_Wallet_Tauri/crates/owt-agent/src/protocols.rs"]
-mod protocols;
+mod agent;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+use owt_agent::protocols;
 use owt_didcomm::{did::peer::*, *};
 use rand_core::{OsRng, RngCore};
 use serde_json::json;
@@ -31,6 +30,9 @@ impl SecretsResolver for Identity {
     }
 }
 fn main() {
+    if std::env::args().nth(1).as_deref() == Some("--agent") {
+        return agent::run();
+    }
     let w = Identity::new(None);
     let m = Identity::new(Some(&std::env::args().nth(1).unwrap()));
     let mut secret = m.jwk();
@@ -55,6 +57,10 @@ fn main() {
     let mut sent = false;
     for (mut msg, expected) in [
         (protocols::mediate_request(), protocols::MEDIATE_GRANT),
+        (
+            protocols::keylist_update(&[(&Identity::new(None).0, "add")]),
+            protocols::KEYLIST_UPDATE_RESPONSE,
+        ),
         (
             protocols::keylist_update(&[(&w.0, "add")]),
             protocols::KEYLIST_UPDATE_RESPONSE,
@@ -116,7 +122,17 @@ fn main() {
         match expected {
             protocols::MEDIATE_GRANT => assert_eq!(reply.message.body["routing_did"], m.0),
             protocols::KEYLIST_UPDATE_RESPONSE => {
-                assert_eq!(reply.message.body["updated"][0]["result"], "success")
+                let requested = &msg.body["updates"][0]["recipient_did"];
+                let result = &reply.message.body["updated"][0];
+                assert_eq!(&result["recipient_did"], requested);
+                assert_eq!(
+                    result["result"],
+                    if requested == &w.0 {
+                        "success"
+                    } else {
+                        "client_error"
+                    }
+                );
             }
             protocols::PICKUP_DELIVERY => {
                 let a = &reply.message.attachments.as_ref().unwrap()[0];

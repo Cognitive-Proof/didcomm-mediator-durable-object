@@ -76,17 +76,23 @@ export class Mailbox extends DurableObject {
       .exec("SELECT 1 FROM account WHERE controller=?", controller)
       .toArray().length;
   }
-  install(did: string, gen: string) {
-    if (!this.authorized(did)) throw Error();
+  install(controller: string, did: string, gen: string) {
+    if (!this.authorized(controller)) throw Error();
     this.sql.exec("INSERT OR IGNORE INTO routes VALUES(?,?)", did, gen);
     return !!this.sql
       .exec("SELECT 1 FROM routes WHERE did=? AND gen=?", did, gen)
       .toArray().length;
   }
-  enqueue(did: string, gen: string, digest: string, payload: string) {
+  enqueue(
+    controller: string,
+    did: string,
+    gen: string,
+    digest: string,
+    payload: string,
+  ) {
     return this.ctx.storage.transactionSync(() => {
       if (
-        !this.authorized(did) ||
+        !this.authorized(controller) ||
         !this.sql
           .exec("SELECT 1 FROM routes WHERE did=? AND gen=?", did, gen)
           .toArray().length
@@ -98,10 +104,7 @@ export class Mailbox extends DurableObject {
           .toArray().length
       )
         return true;
-      if (
-        this.count(did) >= 20 ||
-        new TextEncoder().encode(payload).length > 8192
-      )
+      if (this.count() >= 20 || new TextEncoder().encode(payload).length > 8192)
         return false;
       this.sql.exec(
         "INSERT INTO queue VALUES(?,?,?,?,0)",
@@ -113,16 +116,23 @@ export class Mailbox extends DurableObject {
       return true;
     });
   }
-  count(did: string) {
+  count(did?: string) {
     return Number(
-      this.sql.exec("SELECT count(*) AS n FROM queue WHERE did=?", did).one().n,
+      this.sql
+        .exec(
+          "SELECT count(*) AS n FROM queue WHERE (? IS NULL OR did=?)",
+          did ?? null,
+          did ?? null,
+        )
+        .one().n,
     );
   }
-  batch(did: string, limit: number) {
+  batch(did: string | null, limit: number) {
     return this.ctx.storage.transactionSync(() => {
       const rows = this.sql
         .exec<{ id: string; payload: string }>(
-          "SELECT id,payload FROM queue WHERE did=? ORDER BY rowid LIMIT ?",
+          "SELECT id,payload FROM queue WHERE (? IS NULL OR did=?) ORDER BY rowid LIMIT ?",
+          did,
           did,
           limit,
         )
@@ -135,11 +145,12 @@ export class Mailbox extends DurableObject {
       }));
     });
   }
-  ack(did: string, ids: string[]) {
+  ack(did: string | null, ids: string[]) {
     this.ctx.storage.transactionSync(() => {
       for (const id of ids)
         this.sql.exec(
-          "DELETE FROM queue WHERE did=? AND id=? AND offered=1",
+          "DELETE FROM queue WHERE (? IS NULL OR did=?) AND id=? AND offered=1",
+          did,
           did,
           id,
         );
@@ -192,20 +203,27 @@ async function handle(req: Request, env: Env) {
   )
     return fail();
   const box = env.BOX.getByName(owner);
-  const dir = env.DIR.getByName(await shard(wallet));
+  // Additional routes must be explicitly bound by the enrollment fixture.
+  const bound = (did: unknown): did is string =>
+    typeof did === "string" &&
+    (did === wallet || config.routes?.includes(did) === true);
+  const directory = async (did: string) => env.DIR.getByName(await shard(did));
   const body = msg.body as Record<string, any>;
   if (msg.type === "https://didcomm.org/routing/2.0/forward") {
-    if (body.next !== wallet || msg.attachments?.length !== 1) return fail();
+    const destination = body.next;
+    if (!bound(destination) || msg.attachments?.length !== 1) return fail();
     const inner = (msg.attachments[0].data as any).json;
     if (
       !inner?.ciphertext ||
       !inner.protected ||
       !inner.iv ||
       !inner.tag ||
-      !inner.recipients?.some((r: any) => r.header?.kid === wallet + "#key-2")
+      !inner.recipients?.some(
+        (r: any) => r.header?.kid === destination + "#key-2",
+      )
     )
       return fail();
-    const route = await dir.lookup(wallet);
+    const route = await (await directory(destination)).lookup(destination);
     if (!route || route.owner !== owner) return fail(404);
     const payload = JSON.stringify(inner);
     const digest = await crypto.subtle.digest(
@@ -215,6 +233,7 @@ async function handle(req: Request, env: Env) {
     return fail(
       (await box.enqueue(
         wallet,
+        destination,
         route.gen,
         btoa(String.fromCharCode(...new Uint8Array(digest))),
         payload,
@@ -257,6 +276,10 @@ async function handle(req: Request, env: Env) {
       reply.free();
     }
   };
+  if (msg.type === "https://didcomm.org/trust-ping/2.0/ping")
+    return body.response_requested === false
+      ? fail(202)
+      : respond("https://didcomm.org/trust-ping/2.0/ping-response", {});
   if (msg.type === cm + "mediate-request") {
     await box.grant(wallet);
     return respond(cm + "mediate-grant", { routing_did: mediator });
@@ -266,12 +289,14 @@ async function handle(req: Request, env: Env) {
     if (body.updates?.length !== 1) return fail();
     const [u] = body.updates;
     let result = "client_error";
-    if (u.action === "add" && u.recipient_did === wallet) {
-      const gen = await dir.reserve(wallet, owner);
+    if (u.action === "add" && bound(u.recipient_did)) {
+      const did = u.recipient_did;
+      const dir = await directory(did);
+      const gen = await dir.reserve(did, owner);
       if (
         gen &&
-        (await box.install(wallet, gen)) &&
-        (await dir.activate(wallet, owner, gen))
+        (await box.install(wallet, did, gen)) &&
+        (await dir.activate(did, owner, gen))
       )
         result = "success";
     }
@@ -279,7 +304,7 @@ async function handle(req: Request, env: Env) {
       updated: [{ recipient_did: u.recipient_did, action: u.action, result }],
     });
   }
-  if (body.recipient_did !== undefined && body.recipient_did !== wallet)
+  if (body.recipient_did !== undefined && !bound(body.recipient_did))
     return fail(403);
   if (msg.type === pickup + "messages-received") {
     const ids = body.message_id_list;
@@ -289,7 +314,7 @@ async function handle(req: Request, env: Env) {
       ids.some((id) => typeof id !== "string")
     )
       return fail();
-    await box.ack(wallet, ids);
+    await box.ack(body.recipient_did ?? null, ids);
     return fail(202);
   }
   if (msg.type === pickup + "delivery-request") {
@@ -301,11 +326,15 @@ async function handle(req: Request, env: Env) {
       body.limit !== limit
     )
       return fail();
-    const rows = await box.batch(wallet, limit);
+    const rows = await box.batch(body.recipient_did ?? null, limit);
     if (rows.length) return respond(pickup + "delivery", {}, rows);
-  } else if (msg.type !== pickup + "status-request") return fail();
+  } else if (
+    msg.type !== pickup + "status-request" &&
+    msg.type !== pickup + "live-delivery-change"
+  )
+    return fail();
   return respond(pickup + "status", {
-    message_count: await box.count(wallet),
+    message_count: await box.count(body.recipient_did),
     live_delivery: false,
   });
 }
