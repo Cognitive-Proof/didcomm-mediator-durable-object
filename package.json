@@ -1,0 +1,18 @@
+{
+  "name": "mediator",
+  "private": true,
+  "type": "module",
+  "devDependencies": {
+    "@cloudflare/workers-types": "5.20261216.1",
+    "miniflare": "5.20261216.0",
+    "prettier": "3.10.3",
+    "typescript": "5.9.3",
+    "wrangler": "4.176.0"
+  },
+  "dependencies": {
+    "didcomm": "0.4.1"
+  },
+  "scripts": {
+    "test": "tsc && cargo build --locked --manifest-path probe/Cargo.toml && WRANGLER_LOG_PATH=dist/logs/ WRANGLER_HIDE_BANNER=true wrangler deploy -e staging --dry-run --outdir dist && node probe/run.mjs"
+  }
+}
