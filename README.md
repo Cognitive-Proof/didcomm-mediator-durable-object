@@ -1,101 +1,108 @@
 # DIDComm mediator on Cloudflare Durable Objects
 
-A TypeScript Worker that queues encrypted DIDComm messages in SQLite-backed
-Durable Objects for HTTPS pickup. The restricted test uses the Rust agent from
-[Cognitive-Proof/didcomm-tauri-wallet](https://github.com/Cognitive-Proof/didcomm-tauri-wallet)
-at revision `6a0bd3916a325eee54da03e7287a01bba8ab6fc4` (0.1.0).
-The Worker uses npm didcomm 0.4.1 (WASM) as an experimental candidate.
+A DIDComm v2 mediator as a TypeScript Worker, queueing encrypted messages in SQLite-backed Durable Objects for
+HTTPS pickup. Its first client is the wallet in
+[Cognitive-Proof/didcomm-tauri-wallet](https://github.com/Cognitive-Proof/didcomm-tauri-wallet): the desktop app
+connects to it directly from an invitation (Settings → Mediator).
 
-Fixture contract from those sources: long did:peer:4, #key-2 X25519,
-DIDComm v2 authcrypt with return_route all, thid replies. Coordinate
-Mediation 2.0 mediate-request {} → mediate-grant {routing_did}, keylist-update
-{updates:[{recipient_did,action}]} → updated results. Routing 2.0 forward
-anoncrypt with next and one data.json JWE. Exact wallet pickup prefix
-https://didcomm.org/message-pickup/4.0/ with status-request {}, delivery-request
-{limit:20,message_count_limit:20}, messages-received {message_id_list:[…]}.
-No aliasing to messagepickup/3.0 or messagepickup/4.0. This is a wallet
-wire profile, not a determination of standards compliance.
+Protocols: Coordinate Mediation 2.0 (mediate-request/grant, keylist-update add/remove, keylist-query), Routing 2.0
+(forward), Message Pickup 4.0 (status-request, delivery-request, messages-received; `live_delivery` is always
+false), Trust Ping 2.0, Report Problem 2.0. DIDComm v2 authcrypt and anoncrypt via npm `didcomm` 0.4.1 (WASM; an
+experimental choice pending a maintenance and security review). The wallet uses its own Rust DIDComm, so the tests
+exercise two independent implementations.
 
-## Reproduce
+## How it works
 
-Use Node 25, npm and Rust with Git access to the private wallet repository.
-Run `npm ci` then `CARGO_NET_GIT_FETCH_WITH_CLI=true npm test`. Cargo fetches
-the pinned revision directly. The tests build the Worker and run both
-the wire fixtures and two real wallet agents locally under Miniflare.
-For a Worker-only check without wallet access, run `npx tsc` and
-`npx wrangler deploy -e staging --dry-run`.
+- **Identity.** The mediator is a `did:peer:2` derived from its X25519 key (secret `MEDIATOR_KEY`) and its public
+  endpoint (`PUBLIC_URL`). Changing either changes the DID, and wallets must connect again.
+- **Enrollment.** Closed: the operator mints single-use invitations (`POST /admin/invitations` with the
+  `ADMIN_TOKEN` bearer, or `npm run invite`). A wallet's first message answering an invitation (a trust ping whose
+  `pthid` is the invitation id) creates its account, keyed by its DID, with an opaque random mailbox. Anything else
+  from an unknown DID gets a problem report `e.p.req.not-enrolled`. An invitation expires (72 h by default) and
+  enrolls one DID; the same DID may repeat it, so a lost reply can be retried.
+- **Routes.** An account adds a DID (keylist-update) only if that DID's own document (did:peer:2, or long form
+  did:peer:4) has a DIDComm service routing through this mediator, and only if no other account holds it. Wallets
+  make a fresh DID for each connection and register it before publishing it, so another account cannot claim it
+  first. Removing a route drops its queued messages; a released DID can be claimed again.
+- **Forwarding.** Anyone may post an anoncrypted forward for a registered DID (did:peer:4 matched by its short
+  form). The inner JWE must name that DID among its recipients. Duplicates are queued once.
+- **Pickup.** Per account; messages are redelivered with stable ids until acknowledged.
 
-The probe executable emits disposable secret material on its first stdout
-line. Only run it via the harness, which consumes that line privately.
+Storage: 256 `Directory` shards (`routes-v1-00` … `ff`, by the first byte of SHA-256 of the key) hold routes,
+accounts and invitations; one `Mailbox` per account holds its routes and queue.
 
-For a new private deployment, authenticate Wrangler and run
-`PROBE_DOMAIN=<your-subdomain>.workers.dev node probe/run.mjs --deploy`
-after local tests. Append `--agent` for the two-agent run. That mode
-deploys twice to provision the controller and then its pairwise route,
-rotating the staging bearer each time. This creates a randomly named Worker with two SQLite
-namespaces. PROBE_NAME can select a previous probe for replacement.
-The harness creates a new identity, random mailbox and 256-bit bearer on
-each run. Wrangler uploads the configuration as a secret. A temporary
-mode 0600 file is removed after deployment. The public host rejects
-requests without the test bearer and stops accepting it ten minutes after
-generation. Expiration does not delete the Worker, secret or test storage.
-Use synthetic data only. Retire the Worker and its namespaces when finished.
-
-## Two-agent integration
-
-The receiving agent imports an OOB invitation, sends a trust ping, obtains
-a grant and tries live delivery as the Tauri command does. The Worker
-returns live_delivery false. The agent registers its new pairwise DID,
-then a second agent accepts its invitation and sends a basic message.
-Pickup delivers the queued ping and message. The recipient reads the
-expected plaintext and subsequent pickup returns zero. All 15 requests
-passed locally and against restricted Cloudflare staging on 17 December 2026.
-
-The test creates a disposable encrypted wallet with an in-memory unlock
-key. A loopback HTTP relay passes encrypted bodies to Node, which supplies
-the bearer and forwards them to Miniflare or to Cloudflare via HTTPS.
-Enrollment uses the controller public key and exact pairwise DIDs from
-the disposable store. Only DIDs pointing to this mediator are added as
-extra routes. The Worker never receives the wallet's private keys.
-The mediator DID in this mode points to the temporary relay. It cannot
-be reused as a desktop invitation.
-
-## Original wire fixture results on 17 December 2026
-
-Local Miniflare 5.20261216.0 and the staging deployment with Wrangler 4.176.0
-both passed. An initial
-404 during DNS/route propagation prompted a bounded readiness check.
-
-| Exchange | Verified |
+| Limit | Value |
 | --- | --- |
-| 1–2 | Authenticated grant and controller DID addition with encrypted replies |
-| 3–4 | Two independently wrapped forwards of one encrypted basic message, both HTTP 202 |
-| 5 | Queue count one |
-| 6–7 | Same delivery ID twice before receipt, equal JWE fields and successful wallet decryption |
-| 8–9 | Threaded duplicate receipts accepted |
-| 10 | Queue count zero |
+| Request body | 256 KiB |
+| One queued message | 192 KiB |
+| Queue per mailbox | 100 messages, 8 MiB |
+| Retention | 30 days |
+| Delivery batch | 50 messages |
+| Keylist updates per message | 20 |
 
-Negative checks included wrong bearer (403), missing ciphertext (400)
-and 262145 bytes (413). The Worker uses only provisioned public keys.
-The directory hashes the exact provisioned DID, reserves a generation,
-installs it in the mailbox and activates it. Counts derive from queue
-rows. The probe caps the queue at 20 items of 8 KiB each. The WASM
-library parses JSON attachments, so byte-for-byte JSON formatting is
-unverified. No inner decryption happens in the Worker. Receipts acknowledge
-transport only and confer no application permissions.
+## Operate
 
-## Pilot gates
+```bash
+npm ci
+MEDIATOR_DOMAIN=<subdomain>.workers.dev npm run deploy   # first time: makes the key and the admin token
+npm run invite                                           # a single-use invitation URL for a wallet
+```
 
-The current wire suite adds an eleventh exchange to check rejection
-of an unbound DID. The Tauri GUI has not been exercised. A standalone
-desktop connection still needs a stable endpoint, a compatible staging
-access policy and durable proof of ownership for additional routes.
-Never accept an arbitrary DID from a keylist request.
+The first deploy generates the mediator key and admin token and uploads them as Worker secrets. The admin token
+and URL are kept in `.mediator/admin.json` (mode 0600, git-ignored). The key is kept only in Cloudflare. Later
+deploys keep both. `npm run invite -- --hours 24 --label "Alice's laptop"` sets the expiry and the goal shown in
+the wallet.
 
-Keep public enrollment disabled. Review library maintenance and spec
-revisions before selecting production crypto. Still needed are durable
-operation/replay records, removal and recovery, query, discovery and
-problem reports, rate and storage budgets, retention alarms, key rotation,
-CI with private wallet access and isolated production configuration.
-Test the actual wallet over HTTPS before adding hibernating WebSockets.
-Live delivery stays disabled. No durability, billing or conformance claims.
+Locally: `node scripts/mediator.mjs dev [--port 8797]` runs `wrangler dev` with a `.dev.vars` it creates, and
+`node scripts/mediator.mjs invite --dev` mints invitations for it.
+
+## Test
+
+```bash
+CARGO_NET_GIT_FETCH_WITH_CLI=true npm test   # Miniflare
+npm run test:remote                          # the deployed mediator (.mediator/admin.json)
+```
+
+The probe (`probe/`) uses the wallet's crates at a pinned revision (Git access to the private wallet repository
+needed) and talks to the mediator over HTTP like any client:
+
+- **HTTP:** a wrong admin token gives 403, a wrong media type 415, an oversized body 413.
+- **Wire (29 requests):**
+  - Enrollment: refused without an invitation; an invitation used by one DID is refused to another.
+  - Routes: grants and route rules; a DID that doesn't route here, or that another account holds, is refused.
+    keylist-query.
+  - Forwarding: duplicates are queued once; a forward to a DID that isn't registered gets 404; an inner message
+    not for `next` gets 400.
+  - Pickup: redelivery with stable ids; another account can't see or acknowledge the messages.
+  - Route removal, and unsupported messages.
+- **Agents:** two real wallet agents (owt-agent, as the Tauri app runs it):
+  - Mediation, then a pairwise invitation through the mediator.
+  - A peer connects and writes while the receiver is offline; the receiver reopens its wallet, picks up and replies.
+  - A second wallet can't reuse the first's invitation, and its mailbox stays separate.
+  - Deleting the connection removes the route.
+
+Results:
+- On 17 December 2026 all of this passed under Miniflare and against `owt-mediator` on workers.dev.
+- The wallet repository's `tests/mediator.rs` also passed against both. It drives the Tauri app's own commands: it
+  connects, receives through the background pickup without anyone pressing Fetch, and replies.
+
+## Not yet
+
+- **Live delivery:** WebSockets via Durable Object hibernation. The wallet already supports it; for now the app
+  picks up every 20 s.
+- **Abuse controls:**
+  - Ingress rate limiting.
+  - Replay records for authenticated requests.
+  - Per-sender budgets: the per-mailbox caps above are the only bound.
+- **Account and invitation management:**
+  - Revoking an account.
+  - Listing invitations and expiring them early.
+  - Recovering an account for a wallet that lost its controller DID.
+  - Key rotation for the mediator, which today means a new DID and every wallet reconnecting.
+- **Protocol coverage:**
+  - Discover Features.
+  - Pickup 4.0 `recipient_did` filtering beyond the basics.
+  - Message Pickup 3.0 for other wallets.
+- **Interop:** testing with wallets other than owt; Credo should route to it, but this is untested.
+
+Keep the mediator free of application logic: it moves ciphertext. Delivery acknowledgements confirm transport only.

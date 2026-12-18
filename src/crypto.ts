@@ -1,48 +1,69 @@
 import * as glue from "didcomm/index_bg.js";
 import binary from "didcomm/index_bg.wasm";
 import type * as Library from "didcomm";
+import { mediatorDid, resolvePeer, type DidDoc } from "./didpeer";
 
 const runtime = new WebAssembly.Instance(binary, { "./index_bg.js": glue });
 glue.__wbg_set_wasm(runtime.exports);
 export const Message = (glue as unknown as typeof Library).Message;
 
-export function resolvers(config: {
-  wallet: string;
-  mediator: string;
-  publicKey: JsonWebKey;
+export interface Identity {
+  did: string;
+  kid: string;
+  doc: DidDoc;
   secret: JsonWebKey;
-}) {
-  const { wallet, mediator, publicKey, secret } = config;
-  const id = mediator + "#key-2";
-  const type = "JsonWebKey2020" as const;
-  const { d, ...pub } = secret;
+}
+
+/** The mediator's identity: its X25519 key (a JWK with `d`) and public endpoint. */
+export function identity(secretJson: string, endpoint: string): Identity {
+  const secret = JSON.parse(secretJson) as JsonWebKey;
+  if (secret.kty !== "OKP" || secret.crv !== "X25519" || !secret.x || !secret.d)
+    throw Error("MEDIATOR_KEY must be an X25519 private JWK");
+  const did = mediatorDid(secret.x, endpoint);
+  const kid = did + "#key-1";
+  const { d, ...publicKeyJwk } = secret;
+  return {
+    did,
+    kid,
+    secret,
+    doc: {
+      id: did,
+      keyAgreement: [kid],
+      authentication: [],
+      verificationMethod: [
+        { id: kid, type: "JsonWebKey2020", controller: did, publicKeyJwk },
+      ],
+      service: [
+        {
+          id: did + "#service",
+          type: "DIDCommMessaging",
+          serviceEndpoint: { uri: endpoint, accept: ["didcomm/v2"] },
+        },
+      ],
+    },
+  };
+}
+
+export function resolvers(me: Identity) {
   return {
     docs: {
       async resolve(did: string) {
-        if (did !== wallet && did !== mediator) return null;
-        const kid = did + "#key-2";
-        return {
-          id: did,
-          keyAgreement: [kid],
-          authentication: [],
-          service: [],
-          verificationMethod: [
-            {
-              id: kid,
-              controller: did,
-              type,
-              publicKeyJwk: did === wallet ? publicKey : pub,
-            },
-          ],
-        };
+        if (did === me.did) return me.doc;
+        try {
+          return await resolvePeer(did);
+        } catch {
+          return null;
+        }
       },
     },
     keys: {
       async get_secret(kid: string) {
-        return kid === id ? { id, type, privateKeyJwk: secret } : null;
+        return kid === me.kid
+          ? { id: kid, type: "JsonWebKey2020", privateKeyJwk: me.secret }
+          : null;
       },
       async find_secrets(ids: string[]) {
-        return ids.filter((k) => k === id);
+        return ids.filter((k) => k === me.kid);
       },
     },
   };

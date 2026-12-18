@@ -11,3 +11,4 @@ dist/
 *.key
 secrets.json
 .DS_Store
+.mediator/

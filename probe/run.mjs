@@ -1,170 +1,109 @@
+// Runs the wallet probes against the mediator: locally under Miniflare (default) or against a deployed
+// mediator (`--remote`, using .mediator/admin.json from scripts/mediator.mjs).
 import { Miniflare } from "miniflare";
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { createInterface } from "node:readline";
 import { once } from "node:events";
-import { randomBytes, randomUUID } from "node:crypto";
-import {
-  readFileSync,
-  readdirSync,
-  writeFileSync,
-  mkdtempSync,
-  unlinkSync,
-  rmdirSync,
-  rmSync,
-} from "node:fs";
+import { createServer } from "node:net";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { readFileSync, readdirSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import assert from "node:assert/strict";
-const agent = process.argv.includes("--agent");
-const remote = process.argv.includes("--deploy");
-if (remote)
-  assert.match(process.env.PROBE_DOMAIN ?? "", /^[a-z0-9-]+\.workers\.dev$/);
-const name =
-  process.env.PROBE_NAME || "owt-probe-" + randomBytes(5).toString("hex");
-assert.match(name, /^owt-probe-[a-f0-9]{10}$/);
-const endpoint =
-  remote && process.env.PROBE_DOMAIN
-    ? "https://" + name + "." + process.env.PROBE_DOMAIN + "/didcomm"
-    : "https://fixture.invalid/didcomm";
 
-const temp = agent ? mkdtempSync(".private-owt-") : null;
-const wallet = spawn(
-  "probe/target/debug/wallet-probe",
-  agent ? ["--agent", temp + "/wallet"] : [endpoint],
-  {
-    stdio: ["pipe", "pipe", "inherit"],
-  },
-);
-const done = once(wallet, "exit");
-const lines = createInterface({ input: wallet.stdout })[Symbol.asyncIterator]();
-let token = randomBytes(32).toString("hex");
-const config = {
-  ...JSON.parse((await lines.next()).value),
-  token,
-  owner: randomUUID(),
-  expires: Date.now() + 600000,
-};
-const PROBE = JSON.stringify(config);
-let options;
-let mf,
-  url = "https://fixture.invalid/didcomm";
-function deploy(PROBE) {
-  const dir = mkdtempSync(".private-owt-");
-  const file = dir + "/secrets.json";
-  try {
-    writeFileSync(file, JSON.stringify({ PROBE }), { mode: 0o600 });
-    const output = execFileSync(
-      "node_modules/.bin/wrangler",
-      ["deploy", "-e", "staging", "--name", name, "--secrets-file", file],
-      { encoding: "utf8", stdio: ["ignore", "pipe", "inherit"] },
-    );
-    url = output.match(/https:\/\/[a-z0-9.-]+\.workers\.dev\b/)[0] + "/didcomm";
-    console.log(url);
-    if (process.env.PROBE_DOMAIN) assert.equal(url, endpoint);
-  } finally {
-    unlinkSync(file);
-    rmdirSync(dir);
-  }
-}
-try {
-  if (!remote) {
-    const wasm = readdirSync("dist").find((f) => f.endsWith(".wasm"));
-    const binding = (exportName) => ({
-      type: "durable-object",
-      worker: "probe",
-      exportName,
+const remote = process.argv.includes("--remote");
+let mf, url, token;
+if (remote) {
+  ({ url, token } = JSON.parse(readFileSync(".mediator/admin.json", "utf8")));
+} else {
+  const port = await new Promise((resolve) => {
+    const server = createServer().listen(0, "127.0.0.1", () => {
+      const { port } = server.address();
+      server.close(() => resolve(port));
     });
-    const sqlite = { type: "durable-object", storage: "sqlite" };
-    options = {
-      workers: [
-        {
-          config: {
-            name: "probe",
-            compatibilityDate: "2026-06-01",
-            manifest: {
-              mainModule: "index.js",
-              modulesRoot: process.cwd() + "/dist",
-              modules: {
-                "index.js": {
-                  type: "esm",
-                  contents: readFileSync("dist/index.js", "utf8"),
-                },
-                [wasm]: {
-                  type: "wasm",
-                  contents: readFileSync("dist/" + wasm),
-                },
-              },
+  });
+  url = `http://127.0.0.1:${port}/didcomm`;
+  token = randomBytes(32).toString("hex");
+  const key = generateKeyPairSync("x25519").privateKey.export({ format: "jwk" });
+  const wasm = readdirSync("dist").find((f) => f.endsWith(".wasm"));
+  const binding = (exportName) => ({ type: "durable-object", worker: "mediator", exportName });
+  const sqlite = { type: "durable-object", storage: "sqlite" };
+  mf = new Miniflare({
+    host: "127.0.0.1",
+    port,
+    workers: [
+      {
+        config: {
+          name: "mediator",
+          compatibilityDate: "2026-06-01",
+          manifest: {
+            mainModule: "index.js",
+            modulesRoot: process.cwd() + "/dist",
+            modules: {
+              "index.js": { type: "esm", contents: readFileSync("dist/index.js", "utf8") },
+              [wasm]: { type: "wasm", contents: readFileSync("dist/" + wasm) },
             },
-            env: {
-              PROBE: { type: "text", value: PROBE },
-              BOX: binding("Mailbox"),
-              DIR: binding("Directory"),
-            },
-            exports: { Mailbox: sqlite, Directory: sqlite },
           },
+          env: {
+            MEDIATOR_KEY: { type: "text", value: JSON.stringify(key) },
+            ADMIN_TOKEN: { type: "text", value: token },
+            PUBLIC_URL: { type: "text", value: url },
+            BOX: binding("Mailbox"),
+            DIR: binding("Directory"),
+          },
+          exports: { Mailbox: sqlite, Directory: sqlite },
         },
-      ],
-    };
-    mf = new Miniflare(options);
-  }
-  const send = (body, key = token) =>
-    (mf ? mf.dispatchFetch.bind(mf) : fetch)(url, {
-      method: "POST",
-      redirect: "error",
-      headers: {
-        "content-type": "application/didcomm-encrypted+json",
-        authorization: "Bearer " + key,
       },
-      body,
-    });
-  async function checkAccess() {
-    for (let i = 0; remote && i < 20; i++) {
-      if ((await send("{}")).status === 400) break;
-      await new Promise((resolve) => setTimeout(resolve, 1500));
-    }
-    assert.equal((await send("{}", "bad")).status, 403);
-    assert.equal((await send("{}")).status, 400);
-    assert.equal((await send("x".repeat(262145))).status, 413);
-  }
-  if (!agent) {
-    if (remote) deploy(PROBE);
-    await checkAccess();
-  }
-  let previous;
+    ],
+  });
+  await mf.ready;
+}
+
+const post = (body, type = "application/didcomm-encrypted+json") =>
+  fetch(url, { method: "POST", redirect: "error", headers: { "content-type": type }, body });
+const admin = (key = token) =>
+  fetch(new URL("/admin/invitations", url), {
+    method: "POST",
+    headers: { authorization: "Bearer " + key, "content-type": "application/json" },
+    body: JSON.stringify({ hours: 1, label: "probe" }),
+  });
+async function invitation() {
+  const response = await admin();
+  assert.equal(response.status, 201);
+  const { invitation, url: link } = await response.json();
+  assert.match(link, /\?_oob=/);
+  return JSON.stringify(invitation);
+}
+
+async function run(args, exchange) {
+  const probe = spawn("probe/target/debug/wallet-probe", args, { stdio: ["pipe", "pipe", "inherit"] });
+  const exit = once(probe, "exit");
   let count = 0;
-  for await (const line of { [Symbol.asyncIterator]: () => lines }) {
-    let body = line;
-    if (agent) {
-      const fixture = JSON.parse(line);
-      body = fixture.body;
-      const next = JSON.stringify({
-        ...config,
-        wallet: fixture.wallet,
-        publicKey: fixture.publicKey,
-        routes: fixture.routes,
-      });
-      if (previous !== next) {
-        previous = next;
-        if (remote) {
-          token = randomBytes(32).toString("hex");
-          deploy(JSON.stringify({ ...JSON.parse(next), token }));
-        } else {
-          options.workers[0].config.env.PROBE.value = next;
-          await mf.setOptions(options);
-        }
-        await checkAccess();
-      }
-    }
-    const response = await send(body);
-    console.log(++count, response.status);
-    assert.ok(response.ok);
-    wallet.stdin.write(
-      (response.status === 202 ? "202" : await response.text()) + "\n",
-    );
+  for await (const line of createInterface({ input: probe.stdout })) {
+    const response = await post(line);
+    probe.stdin.write(JSON.stringify({ status: response.status, body: await response.text() }) + "\n");
+    count++;
   }
-  assert.equal((await done)[0], 0);
-  assert.equal(count, agent ? 15 : 11);
-  console.log("wallet probe passed");
+  const [code] = await exit;
+  assert.equal(code, 0, args[0] + " probe failed");
+  return count;
+}
+
+const temp = mkdtempSync(join(tmpdir(), "owt-mediator-"));
+try {
+  // The HTTP surface: no admin without the token, DIDComm only, bounded
+  assert.equal((await admin("x".repeat(64))).status, 403);
+  assert.equal((await post("{}")).status, 400);
+  assert.equal((await post("{}", "application/json")).status, 415);
+  assert.equal((await post("x".repeat(262145))).status, 413);
+  assert.equal((await fetch(url)).status, 200);
+  console.log("http: admin token, media type and size checks");
+
+  const exchanges = await run(["wire", await invitation(), await invitation()]);
+  console.log(`wire probe passed (${exchanges} requests)`);
+  await run(["agent", temp, await invitation(), await invitation()]);
+  console.log("agent probe passed");
 } finally {
-  wallet.kill();
+  rmSync(temp, { recursive: true, force: true });
   await mf?.dispose();
-  if (temp) rmSync(temp, { recursive: true, force: true });
 }
