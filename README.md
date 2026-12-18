@@ -194,6 +194,8 @@ These results do not imply a rollout to the standing mediator or installed deskt
   - Discover Features.
   - Pickup 4.0 `recipient_did` filtering beyond the basics.
   - Message Pickup 3.0 for other wallets.
-- **Interop:** testing with wallets other than owt; Credo should route to it, but this is untested.
+- **Interop:** wallets other than owt as clients of the mediator. Credo as a sender is tested: the wallet
+  repository's `credo_interop.rs` runs Credo 0.8 credential and proof exchanges through it, polling and live, and
+  passed against the deployed mediator on 17 December 2026.
 
 Keep the mediator free of application logic: it moves ciphertext. Delivery acknowledgements confirm transport only.
