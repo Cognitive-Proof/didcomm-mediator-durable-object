@@ -1,3 +1,4 @@
+import { Live, ticketLifetime } from "./live";
 import { Budgets, policy, digest, fresh, proofNonce } from "./security";
 import { DurableObject } from "cloudflare:workers";
 import { Message, identity, resolvers, type Identity } from "./crypto";
@@ -49,7 +50,41 @@ export class Directory extends DurableObject {
     this.sql
       .exec(`CREATE TABLE IF NOT EXISTS routes(did TEXT PRIMARY KEY, owner TEXT, gen TEXT, active INTEGER);
       CREATE TABLE IF NOT EXISTS accounts(controller TEXT PRIMARY KEY, mailbox TEXT, created INTEGER);
-      CREATE TABLE IF NOT EXISTS invites(id TEXT PRIMARY KEY, expires INTEGER, used_by TEXT)`);
+      CREATE TABLE IF NOT EXISTS invites(id TEXT PRIMARY KEY, expires INTEGER, used_by TEXT);
+      CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, mailbox TEXT, generation TEXT, nonce TEXT, expires INTEGER)`);
+  }
+  async ticket(
+    hash: string,
+    mailbox: string,
+    generation: string,
+    nonce: string,
+  ) {
+    const expires = Date.now() + ticketLifetime;
+    this.sql.exec("DELETE FROM tickets WHERE expires<=?", Date.now());
+    this.sql.exec(
+      "INSERT INTO tickets VALUES(?,?,?,?,?)",
+      hash,
+      mailbox,
+      generation,
+      nonce,
+      expires,
+    );
+    if ((await this.ctx.storage.getAlarm()) === null)
+      await this.ctx.storage.setAlarm(expires);
+  }
+  redeemSocket(hash: string) {
+    return this.sql
+      .exec<{ mailbox: string; generation: string; nonce: string }>(
+        "DELETE FROM tickets WHERE hash=? AND expires>? RETURNING mailbox,generation,nonce",
+        hash,
+        Date.now(),
+      )
+      .toArray()[0];
+  }
+  async alarm() {
+    this.sql.exec("DELETE FROM tickets WHERE expires<=?", Date.now());
+    const next = this.sql.exec("SELECT min(expires) AS t FROM tickets").one().t;
+    if (typeof next === "number") await this.ctx.storage.setAlarm(next);
   }
   admit(ip: string) {
     return this.ctx.storage.transactionSync(() => {
@@ -136,7 +171,8 @@ export class Directory extends DurableObject {
 }
 
 /** One account's queue, in its own SQLite database. */
-export class Mailbox extends DurableObject {
+export class Mailbox extends DurableObject<Env> {
+  private live: Live;
   private sql = this.ctx.storage.sql;
   private budgets = new Budgets(this.sql);
   constructor(ctx: DurableObjectState, env: Env) {
@@ -153,6 +189,33 @@ export class Mailbox extends DurableObject {
       CREATE TABLE IF NOT EXISTS verified(did TEXT PRIMARY KEY, gen TEXT);
       CREATE TABLE IF NOT EXISTS seen(hash TEXT PRIMARY KEY, expires INTEGER);
       CREATE INDEX IF NOT EXISTS seen_expires ON seen(expires)`);
+    this.live = new Live(ctx, this, () => me(env));
+  }
+  socketGeneration(sender: string) {
+    return this.live.issue(sender);
+  }
+  async fetch(req: Request) {
+    if (req.headers.get("Upgrade") !== "websocket") return status(400);
+    return this.live.upgrade(
+      req.headers.get("x-generation") ?? "",
+      req.headers.get("x-nonce") ?? "",
+    );
+  }
+  async webSocketMessage(ws: WebSocket, raw: string | ArrayBuffer) {
+    if (!this.budgets.take("socket-frames", policy.controls)) {
+      ws.close(1008, "rate limit");
+      return;
+    }
+    await this.ctx.blockConcurrencyWhile(() => this.live.control(ws, raw));
+  }
+  webSocketClose(ws: WebSocket) {
+    this.live.closed(ws);
+  }
+  webSocketError(ws: WebSocket) {
+    this.live.closed(ws);
+  }
+  async alarm() {
+    await this.live.alarm();
   }
   private active() {
     return !this.sql.exec("SELECT 1 FROM revoked").toArray().length;
@@ -161,6 +224,7 @@ export class Mailbox extends DurableObject {
     if (!this.active()) throw Error("disabled");
   }
   revoke() {
+    this.live.revoke();
     this.ctx.storage.transactionSync(() => {
       this.sql.exec("INSERT OR IGNORE INTO revoked VALUES(1,?)", Date.now());
       this.sql.exec("DELETE FROM challenges");
@@ -271,7 +335,7 @@ export class Mailbox extends DurableObject {
   }
   /** "ok", "full" or "unknown" (no such route). */
   enqueue(did: string, gen: string, digest: string, payload: string) {
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       if (
         !this.active() ||
         !this.verified(did, gen) ||
@@ -301,9 +365,10 @@ export class Mailbox extends DurableObject {
         )
         .one();
       if (n >= limits.messages || bytes + size > limits.bytes) return "full";
+      const id = crypto.randomUUID();
       this.sql.exec(
         "INSERT INTO queue VALUES(?,?,?,?,?,?,0)",
-        crypto.randomUUID(),
+        id,
         did,
         digest,
         payload,
@@ -315,37 +380,47 @@ export class Mailbox extends DurableObject {
         digest,
         Date.now() + policy.duplicateMs,
       );
+      this.live.mark(id);
       return "ok";
     });
+    if (result === "ok") this.ctx.waitUntil(this.live.pump());
+    return result;
   }
-  count(did?: string | null) {
+  count(did?: string | null, except = "") {
     this.guard();
     this.expire();
     return Number(
       this.sql
         .exec(
-          "SELECT count(*) AS n FROM queue WHERE did IN (SELECT did FROM verified) AND (? IS NULL OR did=?)",
+          "SELECT count(*) AS n FROM queue WHERE did IN (SELECT did FROM verified) AND id NOT IN (SELECT id FROM pushes WHERE session=?) AND (? IS NULL OR did=?)",
+          except,
           did ?? null,
           did ?? null,
         )
         .one().n,
     );
   }
-  batch(did: string | null, limit: number) {
+  batch(did: string | null, limit: number, except = "") {
     return this.ctx.storage.transactionSync(() => {
       this.guard();
       this.expire();
       const rows = this.sql
         .exec<{ id: string; payload: string }>(
-          "SELECT id,payload FROM queue WHERE did IN (SELECT did FROM verified) AND (? IS NULL OR did=?) ORDER BY rowid LIMIT ?",
+          "SELECT id,payload FROM queue WHERE did IN (SELECT did FROM verified) AND id NOT IN (SELECT id FROM pushes WHERE session=?) AND (? IS NULL OR did=?) ORDER BY rowid LIMIT ?",
+          except,
           did,
           did,
           limit,
         )
         .toArray();
-      for (const row of rows)
+      let bytes = 0;
+      const bounded = rows.filter(
+        (row) =>
+          (bytes += new TextEncoder().encode(row.payload).length) <= 524288,
+      );
+      for (const row of bounded)
         this.sql.exec("UPDATE queue SET offered=1 WHERE id=?", row.id);
-      return rows.map((row) => ({
+      return bounded.map((row) => ({
         id: row.id,
         data: { json: JSON.parse(row.payload) },
       }));
@@ -758,8 +833,26 @@ async function didcomm(req: Request, env: Env) {
       break;
     }
     case pickup + "status-request":
-    case pickup + "live-delivery-change":
       break;
+    case pickup + "live-delivery-change": {
+      if (body.request_socket === true && body.live_delivery === true) {
+        const generation = await box.socketGeneration(sender);
+        if (!generation) return status(403);
+        const token = b64url(crypto.getRandomValues(new Uint8Array(32)));
+        const nonce = crypto.randomUUID(),
+          hash = await digest(token);
+        await (
+          await directory(env, "ticket:" + hash)
+        ).ticket(hash, mailbox, generation, nonce);
+        return respond(pickup + "status", {
+          live_delivery: false,
+          message_count: await box.count(),
+          socket_ticket: token,
+          socket_nonce: nonce,
+        });
+      }
+      break;
+    }
     default:
       return report(
         "e.p.msg.unsupported",
@@ -780,7 +873,7 @@ export default {
     const path = new URL(req.url).pathname;
     try {
       if (
-        req.method === "POST" &&
+        (req.method === "POST" || req.headers.has("Upgrade")) &&
         (path === "/didcomm" || path.startsWith("/admin/"))
       ) {
         const ip = req.headers.get("CF-Connecting-IP") ?? "local";
@@ -801,6 +894,31 @@ export default {
         return await revoke(req, env);
       if (path === "/admin/invitations" && req.method === "POST")
         return await invitation(req, env);
+      if (
+        path === "/didcomm" &&
+        req.method === "GET" &&
+        req.headers.get("Upgrade")?.toLowerCase() === "websocket"
+      ) {
+        const token = /^Bearer ([A-Za-z0-9_-]{43})$/.exec(
+          req.headers.get("Authorization") ?? "",
+        )?.[1];
+        if (!token || new URL(req.url).search) return status(403);
+        const hash = await digest(token);
+        const binding = await (
+          await directory(env, "ticket:" + hash)
+        ).redeemSocket(hash);
+        if (!binding) return status(403);
+        return env.BOX.getByName(binding.mailbox).fetch(
+          "https://mailbox.internal/",
+          {
+            headers: {
+              Upgrade: "websocket",
+              "x-generation": binding.generation,
+              "x-nonce": binding.nonce,
+            },
+          },
+        );
+      }
       if (path === "/didcomm" && req.method === "GET")
         return json({ did: me(env).did });
       return status(404);

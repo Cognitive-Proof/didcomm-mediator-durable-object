@@ -18,7 +18,7 @@ pub async fn run(dir: &str, invitation: &str, second: &str) {
     // As the app's Settings → Mediator does
     let (grant, _) = receiver.connect_mediator(invitation).await.unwrap();
     assert_eq!(grant.routing_did, mediator);
-    assert!(receiver.start_live_delivery().await.is_err(), "this mediator has no live delivery yet");
+    assert!(!grant.live_delivery);
     eprintln!("agent: mediation granted");
 
     let invite = receiver.create_invitation(None, None, false).await.unwrap();
@@ -68,9 +68,57 @@ pub async fn run(dir: &str, invitation: &str, second: &str) {
     assert_eq!(receiver.pickup().await.unwrap(), 1);
     eprintln!("agent: single-use invitations, separate mailboxes");
 
+    // Queue an offline message before enabling live delivery. The wallet should
+    // retrieve it via a WebSocket pickup request before start_live_delivery returns.
+    sender.send_basic_message(&connection.id, "before live").await.unwrap();
+    receiver.start_live_delivery().await.unwrap();
+    assert!(receiver.mediation().unwrap().live_delivery);
+    assert!(receiver.basic_messages(None).iter().any(|m| m.content == "before live"));
+    let local = std::env::var_os("OWT_LOCAL_MIGRATION").is_some();
+    if local {
+        fixture("hibernate");
+    } else {
+        tokio::time::sleep(Duration::from_secs(15)).await;
+    }
+    sender.send_basic_message(&connection.id, "live one").await.unwrap();
+    sender.send_basic_message(&connection.id, "live two").await.unwrap();
+    wait_for(&receiver, "live two").await;
+    assert_eq!(receiver.basic_messages(None).iter().filter(|m| m.content == "live one").count(), 1);
+    eprintln!("agent: live delivery after idle, no polling");
+    if local {
+        fixture("disconnect");
+        sender.send_basic_message(&connection.id, "during disconnect").await.unwrap();
+        wait_for(&receiver, "during disconnect").await;
+        sender.send_basic_message(&connection.id, "after reconnect").await.unwrap();
+        wait_for(&receiver, "after reconnect").await;
+        eprintln!("agent: reconnect, catch-up and resumed delivery");
+    }
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    receiver.stop_live_delivery().await.unwrap();
+    sender.send_basic_message(&connection.id, "after stop").await.unwrap();
+    assert_eq!(receiver.pickup().await.unwrap(), 1);
+    eprintln!("agent: stopped live mode and resumed HTTP pickup");
+
     // Deleting the connection takes its DID off the mediator, which then refuses messages for it
     receiver.delete_connection(&theirs.id).await.unwrap();
     assert!(receiver.mediator_keylist().await.unwrap().is_empty());
     assert!(sender.send_basic_message(&connection.id, "too late").await.is_err());
     eprintln!("agent: route removed with the connection");
+}
+
+pub fn fixture(name: &str) {
+    println!("{name}");
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+}
+
+async fn wait_for(agent: &Agent, content: &str) {
+    for _ in 0..150 {
+        if agent.basic_messages(None).iter().any(|m| m.content == content) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("missing live message {content}");
 }

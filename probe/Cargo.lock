@@ -1411,7 +1411,7 @@ dependencies = [
 [[package]]
 name = "owt-agent"
 version = "0.1.0"
-source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=ecbf87fa6910beb9c3d4b6fed77e499246d9b382#ecbf87fa6910beb9c3d4b6fed77e499246d9b382"
+source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=b31270ea81497ca86fb83fa16c9b505506176180#b31270ea81497ca86fb83fa16c9b505506176180"
 dependencies = [
  "anyhow",
  "argon2",
@@ -1440,7 +1440,7 @@ dependencies = [
 [[package]]
 name = "owt-didcomm"
 version = "0.1.0"
-source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=ecbf87fa6910beb9c3d4b6fed77e499246d9b382#ecbf87fa6910beb9c3d4b6fed77e499246d9b382"
+source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=b31270ea81497ca86fb83fa16c9b505506176180#b31270ea81497ca86fb83fa16c9b505506176180"
 dependencies = [
  "aes",
  "aes-gcm",
@@ -1465,7 +1465,7 @@ dependencies = [
 [[package]]
 name = "owt-vc"
 version = "0.1.0"
-source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=ecbf87fa6910beb9c3d4b6fed77e499246d9b382#ecbf87fa6910beb9c3d4b6fed77e499246d9b382"
+source = "git+https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git?rev=b31270ea81497ca86fb83fa16c9b505506176180#b31270ea81497ca86fb83fa16c9b505506176180"
 dependencies = [
  "owt-didcomm",
  "rand_core 0.6.4",
@@ -2613,11 +2613,13 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 name = "wallet-probe"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "owt-agent",
  "owt-didcomm",
  "rand_core 0.6.4",
  "serde_json",
  "tokio",
+ "tokio-tungstenite",
 ]
 
 [[package]]

@@ -3,8 +3,10 @@ name="wallet-probe"
 version="0.1.0"
 edition="2021"
 [dependencies]
-owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "ecbf87fa6910beb9c3d4b6fed77e499246d9b382" }
-owt-agent = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "ecbf87fa6910beb9c3d4b6fed77e499246d9b382" }
+owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "b31270ea81497ca86fb83fa16c9b505506176180" }
+owt-agent = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "b31270ea81497ca86fb83fa16c9b505506176180" }
 tokio = { version = "1", features = ["full"] }
 serde_json = "1"
 rand_core = { version = "0.6", features = ["getrandom"] }
+tokio-tungstenite = { version = "0.30.0", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3.34", default-features = false, features = ["sink", "std"] }

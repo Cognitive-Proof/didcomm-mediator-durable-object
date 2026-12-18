@@ -43,13 +43,16 @@ if (command === "dev") {
   );
   child.on("exit", (code) => process.exit(code ?? 0));
 } else if (command === "deploy") {
-  const file = ".mediator/admin.json";
+  const isolated = args.includes("--isolated");
+  const file = isolated ? ".mediator/phase4.json" : ".mediator/admin.json";
   const known = existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : null;
   const domain = process.env.MEDIATOR_DOMAIN;
-  const url = domain ? `https://owt-mediator.${domain}/didcomm` : known?.url;
-  if (!url || !/^https:\/\/owt-mediator\.[a-z0-9-]+\.workers\.dev\/didcomm$/.test(url))
+  const name = isolated ? known?.name ?? "owt-phase4-" + randomBytes(6).toString("hex") : "owt-mediator";
+  if (isolated && !/^owt-phase4-[0-9a-f]{12}$/.test(name)) throw Error("invalid isolated Worker name");
+  const url = domain ? `https://${name}.${domain}/didcomm` : known?.url;
+  if (!url || !url.startsWith("https://" + name + ".") || !/^https:\/\/(?:owt-mediator|owt-phase4-[0-9a-f]{12})\.[a-z0-9-]+\.workers\.dev\/didcomm$/.test(url))
     throw Error("set MEDIATOR_DOMAIN to your workers.dev subdomain, e.g. MEDIATOR_DOMAIN=you.workers.dev");
-  const deploy = ["deploy", "-e", "mediator", "--var", `PUBLIC_URL:${url}`];
+  const deploy = ["deploy", "-e", "mediator", "--name", name, "--var", `PUBLIC_URL:${url}`];
   if (known) {
     execFileSync(wrangler, deploy, { stdio: "inherit" });
     if (known.url !== url) save(file, { ...known, url });
@@ -63,9 +66,10 @@ if (command === "dev") {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
-    save(file, { url, token });
+    save(file, { url, token, name });
   }
-  console.log(`Mediator at ${url}. Mint a wallet invitation with: npm run invite`);
+  if (isolated) console.log(`Isolated mediator at ${url}`);
+  else console.log(`Mediator at ${url}. Mint a wallet invitation with: npm run invite`);
 } else if (command === "revoke") {
   // Accept sensitive identifiers on stdin, never in shell arguments.
   const { url, token } = JSON.parse(readFileSync(args.includes("--dev") ? ".mediator/dev.json" : ".mediator/admin.json", "utf8"));

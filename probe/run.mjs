@@ -14,7 +14,9 @@ import assert from "node:assert/strict";
 const remote = process.argv.includes("--remote");
 let mf, url, token;
 if (remote) {
-  ({ url, token } = JSON.parse(readFileSync(".mediator/admin.json", "utf8")));
+  ({ url, token } = JSON.parse(
+    readFileSync(process.argv.includes("--isolated") ? ".mediator/phase4.json" : ".mediator/admin.json", "utf8"),
+  ));
 } else {
   const port = await new Promise((resolve) => {
     const server = createServer().listen(0, "127.0.0.1", () => {
@@ -100,7 +102,12 @@ async function run(args) {
           mf.unsafeGetDurableObjectStorage("mediator", "Mailbox", { id }),
         ),
       );
-      if (bucket === "expire") {
+      if (bucket === "expire-tickets") {
+        for (const id of await mf.listDurableObjectIds("Directory", "mediator")) {
+          const db = await mf.unsafeGetDurableObjectStorage("mediator", "Directory", { id });
+          await db.exec("UPDATE tickets SET expires=0");
+        }
+      } else if (bucket === "expire") {
         for (const db of boxes) await db.exec("UPDATE challenges SET expires=0");
       } else if (bucket === "reset") {
         for (const db of [gate, ...boxes]) await db.exec("DELETE FROM budgets");
@@ -115,6 +122,22 @@ async function run(args) {
           );
       }
       probe.stdin.write(JSON.stringify({ status: 204 }) + "\n");
+      continue;
+    }
+    if (!remote && (line === "hibernate" || line === "disconnect")) {
+      let found = 0;
+      for (const id of await mf.listDurableObjectIds("Mailbox", "mediator")) {
+        const db = await mf.unsafeGetDurableObjectStorage("mediator", "Mailbox", { id });
+        if (!(await db.exec("SELECT 1 FROM socket_identity")).length) continue;
+        await mf.unsafeEvictDurableObject("mediator", "Mailbox", {
+          id,
+          webSockets: line === "hibernate" ? "hibernate" : "close",
+        });
+        found++;
+      }
+      assert.equal(found, 1);
+      console.log("local: forced " + line);
+      probe.stdin.write("ready\n");
       continue;
     }
     if (!remote && line === "simulate-upgrade") {
@@ -154,7 +177,7 @@ try {
   console.log(`wire probe passed (${exchanges} requests)`);
   await run(["agent", temp, await invitation(), await invitation()]);
   console.log("agent probe passed");
-  if (!remote && process.env.OWT_TAURI_DIR) {
+  if (process.env.OWT_TAURI_DIR) {
     const invite = await invitation();
     const app = spawn("cargo", ["test", "--offline", "-p", "owt-wallet", "--test", "mediator"], {
       cwd: process.env.OWT_TAURI_DIR,

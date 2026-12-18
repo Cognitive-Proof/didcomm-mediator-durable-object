@@ -4,6 +4,7 @@
 //! runner's answer, `{"status":…,"body":…}`, on stdin. `wallet-probe agent <dir> <invitation> <invitation>`:
 //! two real wallet agents that reach the mediator over HTTP themselves (see agent.rs).
 mod agent;
+mod socket;
 use owt_agent::protocols;
 use owt_didcomm::{did::peer::*, did::resolve_local, envelope::wrap_in_forwards, *};
 use rand_core::{OsRng, RngCore};
@@ -52,7 +53,7 @@ struct Wallet<'a> {
 }
 impl Wallet<'_> {
     /// Send `msg` authcrypted to the mediator; the decrypted reply, if it sent one.
-    fn send(&self, mut msg: Message) -> (u64, Option<Message>) {
+    fn pack(&self, mut msg: Message) -> String {
         msg.from = Some(self.me.0.clone());
         msg.to = Some(vec![self.mediator.to_string()]);
         msg.return_route = Some("all".into());
@@ -64,7 +65,10 @@ impl Wallet<'_> {
             &doc,
         )
         .unwrap();
-        let (status, body) = post(&packed.to_string());
+        packed.to_string()
+    }
+    fn send(&self, msg: Message) -> (u64, Option<Message>) {
+        let (status, body) = post(&self.pack(msg.clone()));
         if status != 200 {
             return (status, None);
         }
@@ -318,11 +322,8 @@ fn main() {
     a.register(&route, &proof, "client_error");
     let nonce = b.challenge(&route);
     b.register(&route, &b.proof(&route, &nonce), "success");
-    assert_eq!(forward(&inner, &route.0, &mediator), 202);
-    assert_eq!(b.count(), 1);
-    for _ in 0..2 {
-        assert_eq!(post("revoke-fixture-b").0, 204);
-    }
+    socket::check(&b, &a, &inner, &route.0);
+    assert_eq!(post("revoke-fixture-b").0, 204);
     assert_eq!(b.send(protocols::pickup_delivery_request(1)).0, 403);
     assert_eq!(b.send(protocols::mediate_request()).0, 403);
     assert_eq!(b.send(ping().pthid(inv_b["id"].as_str().unwrap())).0, 403);

@@ -1,13 +1,13 @@
 # DIDComm mediator on Cloudflare Durable Objects
 
 A DIDComm v2 mediator as a TypeScript Worker, queueing encrypted messages in SQLite-backed Durable Objects for
-HTTPS pickup. Its first client is the wallet in
+HTTPS pickup and opt-in WebSocket delivery. Its first client is the wallet in
 [Cognitive-Proof/didcomm-tauri-wallet](https://github.com/Cognitive-Proof/didcomm-tauri-wallet): the desktop app
 connects to it directly from an invitation (Settings → Mediator).
 
 Protocols: Coordinate Mediation 2.0 (mediate-request/grant, keylist-update add/remove, keylist-query), Routing 2.0
-(forward), Message Pickup 4.0 (status-request, delivery-request, messages-received; `live_delivery` is always
-false), Trust Ping 2.0, Report Problem 2.0. DIDComm v2 authcrypt and anoncrypt via npm `didcomm` 0.4.1 (WASM; an
+(forward), Message Pickup 4.0 (status-request, delivery-request, messages-received,
+live-delivery-change), Trust Ping 2.0, Report Problem 2.0. DIDComm v2 authcrypt and anoncrypt via npm `didcomm` 0.4.1 (WASM; an
 experimental choice pending a maintenance and security review). The wallet uses its own Rust DIDComm, so the tests
 exercise two independent implementations.
 
@@ -38,6 +38,40 @@ accounts and invitations; one `Mailbox` per account holds its routes and queue.
 | Retention | 30 days |
 | Delivery batch | 50 messages |
 | Keylist updates per message | 20 |
+
+## Phase 4 WebSocket pilot
+
+Wallet revision `b31270ea81497ca86fb83fa16c9b505506176180` adds ticket negotiation. Existing HTTPS
+clients and senders keep using the same endpoint and DID. The wallet can enable live delivery in Settings.
+For this pilot the URI prefix remains `https://didcomm.org/message-pickup/4.0/`. The ticket handshake
+is a private extension. It is optional for HTTPS.
+
+1. The wallet sends an authenticated HTTPS live-delivery-change with `live_delivery` and
+   `request_socket` true. A status response contains `socket_ticket` and `socket_nonce`.
+   Live mode is still off. The ticket is random, valid for 60 seconds and redeemed once.
+2. The wallet upgrades the same URL over WSS (plain WS only on loopback). It presents the ticket
+   as an Authorization bearer. Never log the header or put the ticket in a URL. A directory shard
+   atomically removes the digest record. The Worker constructs a fresh internal request to the
+   bound mailbox. The mailbox verifies the controller session generation and accepts at most
+   three simultaneous sockets with the Durable Object Hibernation API.
+3. The first frame must be a fresh authcrypted live-delivery-change with the nonce and
+   return_route all within 15 seconds. The mailbox checks identity, freshness, replay protection
+   and revocation. Only pickup traffic is allowed. Enabling live mode replaces any previous
+   live socket for the account. A false value leaves a socket in queued-only mode.
+4. The agent retrieves existing queued messages explicitly. New forwards commit to SQLite first.
+   Live delivery sends one encrypted delivery at a time in queue order. A messages-received
+   receipt removes the offered item. A disconnect or missing receipt leaves the same attachment
+   ID eligible for pickup. Delivery is at least once and duplicate handling belongs in the client.
+5. The socket attachment stores session metadata and a pending ID. Message data and the controller
+   binding stay in SQLite. Alarms enforce the handshake, one-hour session and 60-second receipt
+   deadlines. The mailbox closes slow consumers and limits pickup batches to 512 KiB of enclosed
+   envelopes. There is no application heartbeat. After disconnect the agent requests a new ticket
+   with exponential backoff, then catches up. The desktop app can poll HTTPS when live transport
+   is unavailable. Revocation closes sockets and invalidates outstanding tickets.
+
+The test sends `report_resume: true` on an authenticated socket status request. The reply's
+`socket_resumed` compares the mailbox instance that accepted that socket with the current one.
+No instance identifiers are returned. This distinguishes resumed sockets from fresh connections.
 
 ## Phase 3 pilot controls
 
@@ -110,8 +144,13 @@ Locally: `node scripts/mediator.mjs dev [--port 8797]` runs `wrangler dev` with 
 ```bash
 CARGO_NET_GIT_FETCH_WITH_CLI=true npm test   # Miniflare
 OWT_TAURI_DIR=../Open_Wallet_Tauri npm test  # also exercise Tauri IPC locally
-npm run test:remote                          # only against an upgraded test deployment
+MEDIATOR_DOMAIN=<subdomain>.workers.dev npm run deploy -- --isolated
+OWT_TAURI_DIR=../Open_Wallet_Tauri npm run test:remote -- --isolated
 ```
+
+The isolated deployment has a random Worker name, new secrets and separate Durable Object
+storage. Its local admin configuration is `.mediator/phase4.json`. Repeated isolated deployments
+reuse this configuration. Omitting `--isolated` targets the standing mediator.
 
 The probe (`probe/`) uses the wallet's crates at a pinned revision (Git access to the private wallet repository
 needed) and talks to the mediator over HTTP like any client:
@@ -131,15 +170,20 @@ needed) and talks to the mediator over HTTP like any client:
   - Mediation, then a pairwise invitation through the mediator.
   - A peer connects and writes while the receiver is offline; the receiver reopens its wallet, picks up and replies.
   - A second wallet can't reuse the first's invitation, and its mailbox stays separate.
-  - Deleting the connection removes the route.
+  - WebSocket catch-up, live pushes after idle, return to HTTPS and route deletion.
+  - Miniflare forces hibernation and a disconnect separately to check reconnect behavior.
+  - The wire probe tests consumed tickets, wrong controller, replay, unacknowledged redelivery
+    and revocation. The Tauri test sets the polling interval longer than the test timeout.
 
-Phase 3 was tested locally with Miniflare, the pinned Rust agents and the Tauri mock runtime.
-The earlier workers.dev results predate these controls.
+Phase 4 passed 63 local wire requests and 56 against an isolated Cloudflare Worker.
+The same WSS connection received a message after a mailbox instance change on Cloudflare.
+Both the Rust agent and the Tauri mock runtime received live messages with polling disabled
+for the test duration. The forced disconnect and expired ticket checks run only in Miniflare.
+These results do not imply a rollout to the standing mediator or installed desktop clients.
 
 ## Not yet
 
-- **Live delivery:** WebSockets via Durable Object hibernation. The wallet already supports it; for now the app
-  picks up every 20 s.
+- Shared WebSocket URLs for third-party clients without ticket support.
 - **Abuse controls:**
   - Aggregate storage and account caps, load testing, and reconciliation after interrupted route changes.
 - **Account and invitation management:**
