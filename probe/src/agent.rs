@@ -36,6 +36,12 @@ pub async fn run(dir: &str, invitation: &str, second: &str) {
 
     // The receiver closes and reopens its wallet before picking up
     drop(receiver);
+    if std::env::var_os("OWT_LOCAL_MIGRATION").is_some() {
+        println!("simulate-upgrade");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready");
+    }
     let receiver = wallet(&file, &unlock);
     assert_eq!(receiver.pickup().await.unwrap(), 1);
     assert_eq!(receiver.basic_messages(None)[0].content, "queued through the mediator");

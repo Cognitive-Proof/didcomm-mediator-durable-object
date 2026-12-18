@@ -1,3 +1,4 @@
+import { Budgets, policy, digest, fresh, proofNonce } from "./security";
 import { DurableObject } from "cloudflare:workers";
 import { Message, identity, resolvers, type Identity } from "./crypto";
 import { b64url, resolvePeer, routeKey, routesThrough } from "./didpeer";
@@ -5,7 +6,7 @@ import { b64url, resolvePeer, routeKey, routesThrough } from "./didpeer";
 interface Env {
   /** The mediator's X25519 private key, a JWK (secret). */
   MEDIATOR_KEY: string;
-  /** Bearer token for minting enrollment invitations (secret, at least 32 characters). */
+  /** Bearer token for enrollment and account revocation (secret, at least 32 characters). */
   ADMIN_TOKEN: string;
   /** The public DIDComm endpoint, e.g. https://mediator.example.workers.dev/didcomm */
   PUBLIC_URL: string;
@@ -42,12 +43,29 @@ export async function shard(key: string) {
 /** One of 256 shards: routes (DID → mailbox), accounts (controller DID → mailbox) and invitations. */
 export class Directory extends DurableObject {
   private sql = this.ctx.storage.sql;
+  private budgets = new Budgets(this.sql);
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql
       .exec(`CREATE TABLE IF NOT EXISTS routes(did TEXT PRIMARY KEY, owner TEXT, gen TEXT, active INTEGER);
       CREATE TABLE IF NOT EXISTS accounts(controller TEXT PRIMARY KEY, mailbox TEXT, created INTEGER);
       CREATE TABLE IF NOT EXISTS invites(id TEXT PRIMARY KEY, expires INTEGER, used_by TEXT)`);
+  }
+  admit(ip: string) {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.budgets.available("global", policy.global)) return false;
+      // Reject a saturated client without consuming another global slot.
+      if (!this.budgets.take("ip:" + ip, policy.perIP)) return false;
+      return this.budgets.take("global", policy.global);
+    });
+  }
+  invitationOwner(id: string) {
+    return this.sql
+      .exec<{ used_by: string | null }>(
+        "SELECT used_by FROM invites WHERE id=?",
+        id,
+      )
+      .toArray()[0]?.used_by;
   }
   reserve(did: string, owner: string) {
     return this.ctx.storage.transactionSync(() => {
@@ -69,13 +87,13 @@ export class Directory extends DurableObject {
         did,
         owner,
         gen,
-      ).rowsWritten === 1
+      ).rowsWritten > 0
     );
   }
   release(did: string, owner: string) {
     return (
       this.sql.exec("DELETE FROM routes WHERE did=? AND owner=?", did, owner)
-        .rowsWritten === 1
+        .rowsWritten > 0
     );
   }
   lookup(did: string) {
@@ -112,7 +130,7 @@ export class Directory extends DurableObject {
         id,
         Date.now(),
         controller,
-      ).rowsWritten === 1
+      ).rowsWritten > 0
     );
   }
 }
@@ -120,32 +138,127 @@ export class Directory extends DurableObject {
 /** One account's queue, in its own SQLite database. */
 export class Mailbox extends DurableObject {
   private sql = this.ctx.storage.sql;
+  private budgets = new Budgets(this.sql);
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql
       .exec(`CREATE TABLE IF NOT EXISTS account(controller TEXT PRIMARY KEY);
       CREATE TABLE IF NOT EXISTS routes(did TEXT PRIMARY KEY, original TEXT, gen TEXT);
       CREATE TABLE IF NOT EXISTS queue(id TEXT PRIMARY KEY, did TEXT, digest TEXT, payload TEXT,
-        size INTEGER, created INTEGER, offered INTEGER, UNIQUE(did,digest))`);
+        size INTEGER, created INTEGER, offered INTEGER, UNIQUE(did,digest));
+      CREATE TABLE IF NOT EXISTS revoked(id INTEGER PRIMARY KEY, at INTEGER);
+      CREATE TABLE IF NOT EXISTS replay(hash TEXT PRIMARY KEY, expires INTEGER);
+      CREATE INDEX IF NOT EXISTS replay_expires ON replay(expires);
+      CREATE TABLE IF NOT EXISTS challenges(route TEXT PRIMARY KEY, nonce TEXT, expires INTEGER);
+      CREATE TABLE IF NOT EXISTS verified(did TEXT PRIMARY KEY, gen TEXT);
+      CREATE TABLE IF NOT EXISTS seen(hash TEXT PRIMARY KEY, expires INTEGER);
+      CREATE INDEX IF NOT EXISTS seen_expires ON seen(expires)`);
   }
-  grant(controller: string) {
-    this.sql.exec("INSERT OR IGNORE INTO account VALUES(?)", controller);
+  private active() {
+    return !this.sql.exec("SELECT 1 FROM revoked").toArray().length;
+  }
+  private guard() {
+    if (!this.active()) throw Error("disabled");
+  }
+  revoke() {
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec("INSERT OR IGNORE INTO revoked VALUES(1,?)", Date.now());
+      this.sql.exec("DELETE FROM challenges");
+    });
+  }
+  authorize(controller: string, hash: string, updates: number) {
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.active()) return "revoked";
+      const account = this.sql
+        .exec("SELECT controller FROM account")
+        .toArray()[0];
+      if (account && account.controller !== controller) return "revoked";
+      if (!account) this.sql.exec("INSERT INTO account VALUES(?)", controller);
+      if (!this.budgets.take("control", policy.controls)) return "limited";
+      const now = Date.now();
+      this.sql.exec("DELETE FROM replay WHERE expires<=?", now);
+      if (
+        !this.sql.exec(
+          "INSERT OR IGNORE INTO replay VALUES(?,?)",
+          hash,
+          now + (policy.age + policy.skew + 1) * 1000,
+        ).rowsWritten
+      )
+        return "replay";
+      if (
+        updates &&
+        !this.budgets.take("registration", policy.registrations, updates)
+      )
+        return "limited";
+
+      return "ok";
+    });
+  }
+  challenge(route: string) {
+    this.guard();
+    const nonce = crypto.randomUUID();
+    this.sql.exec("DELETE FROM challenges WHERE expires<=?", Date.now());
+    this.sql.exec(
+      "INSERT OR REPLACE INTO challenges VALUES(?,?,?)",
+      route,
+      nonce,
+      Date.now() + policy.challengeMs,
+    );
+    return nonce;
+  }
+  consume(route: string, nonce: string) {
+    this.guard();
+    return (
+      this.sql.exec(
+        "DELETE FROM challenges WHERE route=? AND nonce=? AND expires>?",
+        route,
+        nonce,
+        Date.now(),
+      ).rowsWritten > 0
+    );
+  }
+  verified(did: string, gen: string) {
+    this.guard();
+    return !!this.sql
+      .exec("SELECT 1 FROM verified WHERE did=? AND gen=?", did, gen)
+      .toArray().length;
   }
   install(did: string, original: string, gen: string) {
-    this.sql.exec(
-      "INSERT OR REPLACE INTO routes VALUES(?,?,?)",
-      did,
-      original,
-      gen,
-    );
+    return this.ctx.storage.transactionSync(() => {
+      if (!this.active()) return false;
+      this.sql.exec(
+        "INSERT OR REPLACE INTO routes VALUES(?,?,?)",
+        did,
+        original,
+        gen,
+      );
+      this.sql.exec("INSERT OR REPLACE INTO verified VALUES(?,?)", did, gen);
+      this.sql.exec("DELETE FROM challenges WHERE route=?", did);
+      return true;
+    });
   }
   uninstall(did: string) {
     this.ctx.storage.transactionSync(() => {
+      this.guard();
+      this.sql.exec("DELETE FROM challenges WHERE route=?", did);
+      this.sql.exec("DELETE FROM verified WHERE did=?", did);
       this.sql.exec("DELETE FROM routes WHERE did=?", did);
       this.sql.exec("DELETE FROM queue WHERE did=?", did);
     });
   }
+  pendingProofs() {
+    this.guard();
+    return this.sql
+      .exec<{ original: string }>(
+        `SELECT r.original FROM routes r
+      WHERE NOT EXISTS(SELECT 1 FROM verified v WHERE v.did=r.did AND v.gen=r.gen)
+      ORDER BY r.rowid LIMIT 4`,
+      )
+      .toArray()
+      .map((r) => r.original);
+  }
   routes() {
+    this.guard();
     return this.sql
       .exec<{ original: string }>("SELECT original FROM routes ORDER BY rowid")
       .toArray();
@@ -160,11 +273,20 @@ export class Mailbox extends DurableObject {
   enqueue(did: string, gen: string, digest: string, payload: string) {
     return this.ctx.storage.transactionSync(() => {
       if (
+        !this.active() ||
+        !this.verified(did, gen) ||
         !this.sql
           .exec("SELECT 1 FROM routes WHERE did=? AND gen=?", did, gen)
           .toArray().length
       )
         return "unknown";
+      if (!this.budgets.take("inbound", policy.inbound)) return "full";
+      this.sql.exec("DELETE FROM seen WHERE expires<=?", Date.now());
+      if (
+        this.sql.exec("SELECT 1 FROM seen WHERE hash=?", digest).toArray()
+          .length
+      )
+        return "ok";
       if (
         this.sql
           .exec("SELECT 1 FROM queue WHERE did=? AND digest=?", did, digest)
@@ -188,15 +310,21 @@ export class Mailbox extends DurableObject {
         size,
         Date.now(),
       );
+      this.sql.exec(
+        "INSERT INTO seen VALUES(?,?)",
+        digest,
+        Date.now() + policy.duplicateMs,
+      );
       return "ok";
     });
   }
   count(did?: string | null) {
+    this.guard();
     this.expire();
     return Number(
       this.sql
         .exec(
-          "SELECT count(*) AS n FROM queue WHERE (? IS NULL OR did=?)",
+          "SELECT count(*) AS n FROM queue WHERE did IN (SELECT did FROM verified) AND (? IS NULL OR did=?)",
           did ?? null,
           did ?? null,
         )
@@ -205,9 +333,11 @@ export class Mailbox extends DurableObject {
   }
   batch(did: string | null, limit: number) {
     return this.ctx.storage.transactionSync(() => {
+      this.guard();
+      this.expire();
       const rows = this.sql
         .exec<{ id: string; payload: string }>(
-          "SELECT id,payload FROM queue WHERE (? IS NULL OR did=?) ORDER BY rowid LIMIT ?",
+          "SELECT id,payload FROM queue WHERE did IN (SELECT did FROM verified) AND (? IS NULL OR did=?) ORDER BY rowid LIMIT ?",
           did,
           did,
           limit,
@@ -221,10 +351,16 @@ export class Mailbox extends DurableObject {
       }));
     });
   }
-  ack(ids: string[]) {
+  ack(ids: string[], recipient: string | null) {
     this.ctx.storage.transactionSync(() => {
+      this.guard();
       for (const id of ids)
-        this.sql.exec("DELETE FROM queue WHERE id=? AND offered=1", id);
+        this.sql.exec(
+          "DELETE FROM queue WHERE id=? AND offered=1 AND did IN (SELECT did FROM verified) AND (? IS NULL OR did=?)",
+          id,
+          recipient,
+          recipient,
+        );
     });
   }
 }
@@ -318,6 +454,28 @@ async function readBody(req: Request) {
   return new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, n));
 }
 
+async function revoke(req: Request, env: Env) {
+  if (!bearer(req, env.ADMIN_TOKEN)) return status(403);
+  const data = await req.json<{ controller?: string; invitation?: string }>();
+  let controller: string | undefined | null;
+  if (typeof data.invitation === "string" && data.invitation.length === 36) {
+    controller = await (
+      await directory(env, "invite:" + data.invitation)
+    ).invitationOwner(data.invitation);
+  } else if (
+    typeof data.controller === "string" &&
+    data.controller.length <= 16384 &&
+    data.controller.startsWith("did:peer:")
+  ) {
+    controller = routeKey(data.controller);
+  } else return status(400);
+  if (!controller) return status(404);
+  const mailbox = await (await directory(env, controller)).account(controller);
+  if (!mailbox) return status(404);
+  await env.BOX.getByName(mailbox).revoke();
+  return status(204);
+}
+
 async function didcomm(req: Request, env: Env) {
   const raw = await readBody(req);
   if (typeof raw === "number") return status(raw);
@@ -366,7 +524,20 @@ async function didcomm(req: Request, env: Env) {
       new Uint8Array(
         await crypto.subtle.digest(
           "SHA-256",
-          new TextEncoder().encode(payload),
+          new TextEncoder().encode(
+            JSON.stringify([
+              destination,
+              route.gen,
+              inner.protected,
+              inner.iv,
+              inner.ciphertext,
+              inner.tag,
+              inner.recipients.map((r: any) => [
+                r.header?.kid,
+                r.encrypted_key,
+              ]),
+            ]),
+          ),
         ),
       ),
     );
@@ -384,7 +555,11 @@ async function didcomm(req: Request, env: Env) {
     !meta.authenticated ||
     typeof msg.from !== "string" ||
     !meta.encrypted_from_kid ||
-    routeKey(meta.encrypted_from_kid) !== routeKey(msg.from) ||
+    msg.from.includes("#") ||
+    !meta.encrypted_from_kid.startsWith(msg.from + "#") ||
+    !(await resolvePeer(msg.from))?.keyAgreement.includes(
+      meta.encrypted_from_kid,
+    ) ||
     msg.return_route !== "all"
   )
     return status(403);
@@ -424,13 +599,25 @@ async function didcomm(req: Request, env: Env) {
   const report = (code: string, comment: string) =>
     respond(problem, { code, comment });
 
+  if (
+    !fresh(msg.created_time, msg.expires_time) ||
+    !msg.id ||
+    msg.id.length > 256 ||
+    msg.type.length > 512
+  )
+    return report(
+      "e.p.msg.stale",
+      "A fresh timestamp and bounded message ID are required.",
+    );
   const accounts = await directory(env, controller);
   let mailbox = await accounts.account(controller);
   if (!mailbox) {
     // Enrollment: the first message answering one of our invitations (its id as the parent thread)
     const invite = typeof msg.pthid === "string" ? msg.pthid : null;
     if (
+      msg.type !== ping + "ping" ||
       !invite ||
+      invite.length !== 36 ||
       !(await (
         await directory(env, "invite:" + invite)
       ).redeem(invite, controller))
@@ -440,9 +627,20 @@ async function didcomm(req: Request, env: Env) {
         "This mediator serves enrolled wallets only. Connect with an invitation from its operator; each invitation works once.",
       );
     mailbox = await accounts.enroll(controller);
-    await env.BOX.getByName(mailbox).grant(controller);
   }
   const box = env.BOX.getByName(mailbox);
+  const hash = await digest(JSON.stringify([controller, msg.type, msg.id]));
+  const decision = await box.authorize(
+    controller,
+    hash,
+    msg.type === cm + "keylist-update" && Array.isArray(body.updates)
+      ? body.updates.length
+      : 0,
+  );
+  if (decision === "limited") return status(429);
+  if (decision === "revoked") return status(403);
+  if (decision === "replay")
+    return report("e.p.msg.replay", "Use a new message ID.");
 
   switch (msg.type) {
     case ping + "ping":
@@ -450,7 +648,6 @@ async function didcomm(req: Request, env: Env) {
         ? status(202)
         : respond(ping + "ping-response", {});
     case cm + "mediate-request":
-      await box.grant(controller);
       return respond(cm + "mediate-grant", { routing_did: mediator.did });
     case cm + "keylist-update": {
       const updates = body.updates;
@@ -469,13 +666,37 @@ async function didcomm(req: Request, env: Env) {
           const key = routeKey(did);
           const dir = await directory(env, key);
           if (action === "add") {
-            // Only DIDs whose own document routes through us: a fresh did:peer of the wallet's.
             const doc = await resolvePeer(did).catch(() => null);
-            if (doc && routesThrough(doc, mediator.did)) {
-              const gen = await dir.reserve(key, mailbox);
-              if (gen) {
-                await box.install(key, did, gen);
-                if (await dir.activate(key, mailbox, gen)) result = "success";
+            if (doc && !did.includes("#") && routesThrough(doc, mediator.did)) {
+              const current = await dir.lookup(key);
+              if (
+                current?.owner === mailbox &&
+                (await box.verified(key, current.gen))
+              ) {
+                result = "no_change";
+              } else if (did !== sender && update.proof === undefined) {
+                const challenge = await box.challenge(key);
+                updated.push({ recipient_did: did, action, result, challenge });
+                continue;
+              } else {
+                const nonce = await proofNonce(
+                  update.proof,
+                  did,
+                  sender,
+                  mediator,
+                );
+                if (
+                  did === sender ||
+                  (nonce && (await box.consume(key, nonce)))
+                ) {
+                  const gen = await dir.reserve(key, mailbox);
+                  if (
+                    gen &&
+                    (await box.install(key, did, gen)) &&
+                    (await dir.activate(key, mailbox, gen))
+                  )
+                    result = "success";
+                }
               }
             }
           } else if (action === "remove") {
@@ -521,7 +742,7 @@ async function didcomm(req: Request, env: Env) {
         ids.some((id) => typeof id !== "string")
       )
         return status(400);
-      await box.ack(ids);
+      await box.ack(ids, recipient);
       return status(202);
     }
     case pickup + "delivery-request": {
@@ -545,7 +766,9 @@ async function didcomm(req: Request, env: Env) {
         `This mediator does not handle ${String(msg.type).slice(0, 200)}`,
       );
   }
+  const pending = await box.pendingProofs();
   return respond(pickup + "status", {
+    ...(pending.length ? { reverify_routes: pending } : {}),
     ...(recipient ? { recipient_did: body.recipient_did } : {}),
     message_count: await box.count(recipient),
     live_delivery: false,
@@ -556,8 +779,26 @@ export default {
   async fetch(req: Request, env: Env) {
     const path = new URL(req.url).pathname;
     try {
+      if (
+        req.method === "POST" &&
+        (path === "/didcomm" || path.startsWith("/admin/"))
+      ) {
+        const ip = req.headers.get("CF-Connecting-IP") ?? "local";
+        // Keep administrative revocation available if public traffic fills its own budget.
+        const gate =
+          path === "/didcomm" ? "admission-v1" : "admin-admission-v1";
+        if (!(await env.DIR.getByName(gate).admit(await digest(ip))))
+          return new Response(null, {
+            status: 429,
+            headers: {
+              "retry-after": String(60 - (Math.floor(Date.now() / 1000) % 60)),
+            },
+          });
+      }
       if (path === "/didcomm" && req.method === "POST")
         return await didcomm(req, env);
+      if (path === "/admin/revoke" && req.method === "POST")
+        return await revoke(req, env);
       if (path === "/admin/invitations" && req.method === "POST")
         return await invitation(req, env);
       if (path === "/didcomm" && req.method === "GET")

@@ -17,6 +17,7 @@
     "test": "npm run build && cargo build --locked --manifest-path probe/Cargo.toml && node probe/run.mjs",
     "test:remote": "cargo build --locked --manifest-path probe/Cargo.toml && node probe/run.mjs --remote",
     "deploy": "node scripts/mediator.mjs deploy",
-    "invite": "node scripts/mediator.mjs invite"
+    "invite": "node scripts/mediator.mjs invite",
+    "revoke": "node scripts/mediator.mjs revoke"
   }
 }

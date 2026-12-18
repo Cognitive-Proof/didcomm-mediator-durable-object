@@ -66,6 +66,19 @@ if (command === "dev") {
     save(file, { url, token });
   }
   console.log(`Mediator at ${url}. Mint a wallet invitation with: npm run invite`);
+} else if (command === "revoke") {
+  // Accept sensitive identifiers on stdin, never in shell arguments.
+  const { url, token } = JSON.parse(readFileSync(args.includes("--dev") ? ".mediator/dev.json" : ".mediator/admin.json", "utf8"));
+  const target = readFileSync(0,"utf8").trim();
+  if (!target.startsWith("did:peer:") && !/^[0-9a-f-]{36}$/.test(target))
+    throw Error("expected the original invitation ID or the controller DID on stdin");
+  const response = await fetch(new URL("/admin/revoke", url), {
+    method: "POST", redirect: "error",
+    headers: { authorization: "Bearer " + token, "content-type": "application/json" },
+    body: JSON.stringify(target.startsWith("did:") ? { controller: target } : { invitation: target }),
+  });
+  if(response.status!==204)throw Error("Revocation failed with HTTP "+response.status);
+  console.log("Account frozen.");
 } else if (command === "invite") {
   const file = args.includes("--dev") ? ".mediator/dev.json" : ".mediator/admin.json";
   if (!existsSync(file)) throw Error(`no ${file}: run ${args.includes("--dev") ? "dev" : "deploy"} first`);
@@ -80,6 +93,6 @@ if (command === "dev") {
   console.error(`Single use, until ${expires}. Paste into the wallet: Settings → Mediator.`);
   console.log(link);
 } else {
-  console.error("usage: node scripts/mediator.mjs dev | deploy | invite [--dev]");
+  console.error("usage: node scripts/mediator.mjs dev | deploy | invite [--dev] | revoke [--dev]");
   process.exit(1);
 }

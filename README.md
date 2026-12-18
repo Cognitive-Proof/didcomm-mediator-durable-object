@@ -20,10 +20,9 @@ exercise two independent implementations.
   `pthid` is the invitation id) creates its account, keyed by its DID, with an opaque random mailbox. Anything else
   from an unknown DID gets a problem report `e.p.req.not-enrolled`. An invitation expires (72 h by default) and
   enrolls one DID; the same DID may repeat it, so a lost reply can be retried.
-- **Routes.** An account adds a DID (keylist-update) only if that DID's own document (did:peer:2, or long form
-  did:peer:4) has a DIDComm service routing through this mediator, and only if no other account holds it. Wallets
-  make a fresh DID for each connection and register it before publishing it, so another account cannot claim it
-  first. Removing a route drops its queued messages; a released DID can be claimed again.
+- **Routes.** The DID document must route through this mediator. Each additional pairwise DID requires
+  a single-use proof before reservation. One generation belongs to one mailbox. Removal drops the old queue
+  for that route. A new registration requires fresh proof.
 - **Forwarding.** Anyone may post an anoncrypted forward for a registered DID (did:peer:4 matched by its short
   form). The inner JWE must name that DID among its recipients. Duplicates are queued once.
 - **Pickup.** Per account; messages are redelivered with stable ids until acknowledged.
@@ -39,6 +38,56 @@ accounts and invitations; one `Mailbox` per account holds its routes and queue.
 | Retention | 30 days |
 | Delivery batch | 50 messages |
 | Keylist updates per message | 20 |
+
+## Phase 3 pilot controls
+
+**Roll out the wallet first.** Use wallet commit `ecbf87fa6910beb9c3d4b6fed77e499246d9b382` or later.
+Routes registered before this upgrade remain reserved, but cannot receive or deliver until verified.
+The updated agent checks up to four known routes per pickup in response to `reverify_routes`.
+It uses the original pairwise keys and retains the existing queue, subject to normal retention.
+Senders can receive 404 until the recipient polls. Older wallets cannot answer the challenge.
+The active Worker is a separate deployment from the Git repositories.
+
+### Route proof
+
+This is a private extension to keylist-update. An unproved additional DID receives a
+`client_error` update with a `challenge`. The wallet retries in a fresh controller message
+with a nested `proof` JWE. The pairwise DID authcrypts a
+`https://cognitive-proof.org/route-proof/1.0/add` message to this mediator containing
+the controller DID and nonce. The server verifies both senders and consumes the nonce
+atomically in the requesting mailbox. A nonce lasts 60 seconds and a new challenge replaces
+the previous one for this route. The authenticated controller can register itself directly
+if its document routes here. Repeating an already verified add returns `no_change`.
+
+### Replay and admission
+
+Authenticated controls require created_time in seconds, at most five minutes old or one minute
+ahead. Expired messages fail. A digest of controller, operation URI and message ID is retained
+for 361 seconds. Retry a lost response with a fresh ID. Anonymous forwards ignore the sender's
+message ID and use the route generation and encrypted envelope fields for deduplication.
+A queued duplicate remains suppressed while queued and for at least five minutes from insertion,
+including after early acknowledgement. Expired records are pruned on subsequent activity.
+
+Fixed one-minute windows return HTTP 429 on exhaustion. The pilot defaults in `src/security.ts`
+are 180 requests per IP and 1,800 total before body processing, with separate admission objects
+for DIDComm and administration. Mailboxes allow 120 controls, 120 inbound submissions and 40
+keylist entries per minute. Both challenge and proof requests count. The IP key uses a digest
+of CF-Connecting-IP with a shared fallback in local development. Treat these digests as sensitive.
+The centralized admission object needs load testing before scaling.
+
+### Account revocation
+
+An administrator can freeze a mailbox by posting JSON containing either `controller` (the
+mediator connection DID) or `invitation` (the original redeemed invitation ID) to
+`/admin/revoke` with the admin bearer. To use the CLI, store just the identifier in a private
+file outside the repository and run `npm run revoke < /path/to/identifier`. Add `-- --dev`
+before the redirect for local development. Never supply the entire invitation URL.
+
+A successful freeze returns 204, including retries. It cancels outstanding challenges, blocks
+controls and pickup (403), rejects new forwards (404) and retains route ownership. The freeze
+survives a restart and cannot be undone by reconnecting. This does not delete the mailbox,
+recall prior deliveries or automatically recover access. No unfreeze operation exists.
+Keep the admin token private.
 
 ## Operate
 
@@ -60,42 +109,40 @@ Locally: `node scripts/mediator.mjs dev [--port 8797]` runs `wrangler dev` with 
 
 ```bash
 CARGO_NET_GIT_FETCH_WITH_CLI=true npm test   # Miniflare
-npm run test:remote                          # the deployed mediator (.mediator/admin.json)
+OWT_TAURI_DIR=../Open_Wallet_Tauri npm test  # also exercise Tauri IPC locally
+npm run test:remote                          # only against an upgraded test deployment
 ```
 
 The probe (`probe/`) uses the wallet's crates at a pinned revision (Git access to the private wallet repository
 needed) and talks to the mediator over HTTP like any client:
 
 - **HTTP:** a wrong admin token gives 403, a wrong media type 415, an oversized body 413.
-- **Wire (29 requests):**
+- **Wire:**
   - Enrollment: refused without an invitation; an invitation used by one DID is refused to another.
   - Routes: grants and route rules; a DID that doesn't route here, or that another account holds, is refused.
     keylist-query.
   - Forwarding: duplicates are queued once; a forward to a DID that isn't registered gets 404; an inner message
     not for `next` gets 400.
   - Pickup: redelivery with stable ids; another account can't see or acknowledge the messages.
-  - Route removal, and unsupported messages.
+  - Wrong keys, stale and repeated messages, proof reuse, route removal and revoked access.
+  - The remote probe freezes only its own second disposable wire account. Local-only tests use
+    Miniflare storage inspection to expire a challenge, exhaust budgets and simulate an upgrade.
 - **Agents:** two real wallet agents (owt-agent, as the Tauri app runs it):
   - Mediation, then a pairwise invitation through the mediator.
   - A peer connects and writes while the receiver is offline; the receiver reopens its wallet, picks up and replies.
   - A second wallet can't reuse the first's invitation, and its mailbox stays separate.
   - Deleting the connection removes the route.
 
-Results:
-- On 17 December 2026 all of this passed under Miniflare and against `owt-mediator` on workers.dev.
-- The wallet repository's `tests/mediator.rs` also passed against both. It drives the Tauri app's own commands: it
-  connects, receives through the background pickup without anyone pressing Fetch, and replies.
+Phase 3 was tested locally with Miniflare, the pinned Rust agents and the Tauri mock runtime.
+The earlier workers.dev results predate these controls.
 
 ## Not yet
 
 - **Live delivery:** WebSockets via Durable Object hibernation. The wallet already supports it; for now the app
   picks up every 20 s.
 - **Abuse controls:**
-  - Ingress rate limiting.
-  - Replay records for authenticated requests.
-  - Per-sender budgets: the per-mailbox caps above are the only bound.
+  - Aggregate storage and account caps, load testing, and reconciliation after interrupted route changes.
 - **Account and invitation management:**
-  - Revoking an account.
   - Listing invitations and expiring them early.
   - Recovering an account for a wallet that lost its controller DID.
   - Key rotation for the mediator, which today means a new DID and every wallet reconnecting.
