@@ -54,9 +54,13 @@ struct Wallet<'a> {
 impl Wallet<'_> {
     /// Send `msg` authcrypted to the mediator; the decrypted reply, if it sent one.
     fn pack(&self, mut msg: Message) -> String {
+        msg.return_route = Some("all".into());
+        self.pack_as_is(msg)
+    }
+    /// Without asking for an answer on the same channel, as Message Pickup 4.0 sends a receipt.
+    fn pack_as_is(&self, mut msg: Message) -> String {
         msg.from = Some(self.me.0.clone());
         msg.to = Some(vec![self.mediator.to_string()]);
-        msg.return_route = Some("all".into());
         let doc = resolve_local(self.mediator).unwrap();
         let packed = pack_authcrypt(
             &msg,
@@ -298,20 +302,28 @@ fn main() {
         assert_eq!(opened.message, basic);
     }
     assert_eq!(ids[0], ids[1]);
-    b.expect(
+    let nothing = b.expect(
         protocols::pickup_delivery_request(5),
-        protocols::PICKUP_STATUS,
+        protocols::PICKUP_DELIVERY,
+    );
+    assert!(
+        nothing.attachments.is_some_and(|a| a.is_empty()),
+        "an empty queue is an empty delivery"
     );
     assert_eq!(
         b.send(protocols::pickup_messages_received(&ids[..1])).0,
         202
     );
     assert_eq!(a.count(), 1, "another account cannot acknowledge");
-    assert_eq!(
-        a.send(protocols::pickup_messages_received(&ids[..1])).0,
-        202
-    );
+    let receipt = a.pack_as_is(protocols::pickup_messages_received(&ids[..1]));
+    assert_eq!(post(&receipt).0, 202, "a receipt needs no return_route");
     assert_eq!(a.count(), 0);
+    assert_eq!(post(&receipt).0, 400, "a replayed receipt is not answered");
+    assert_eq!(
+        post(&a.pack_as_is(protocols::pickup_status_request())).0,
+        403,
+        "a request that wants an answer must ask for it here"
+    );
     assert_eq!(forward(&inner, &route.0, &mediator), 202);
     assert_eq!(a.count(), 0, "duplicate after receipt must not requeue");
     eprintln!("wire: pickup");
