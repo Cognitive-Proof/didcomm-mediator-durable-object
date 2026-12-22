@@ -261,7 +261,8 @@ export class Live {
         msg.from !== sender ||
         msg.to?.length !== 1 ||
         msg.to[0] !== me.did ||
-        msg.return_route !== "all" ||
+        // Once per socket, in the frame that opens the session
+        (s.nonce && msg.return_route !== "all") ||
         !meta.encrypted_from_kid?.startsWith(sender + "#") ||
         !(await resolvePeer(sender))?.keyAgreement.includes(
           meta.encrypted_from_kid,
@@ -323,16 +324,14 @@ export class Live {
         const n = body.message_count_limit ?? body.limit;
         if (!Number.isSafeInteger(n) || n < 1) return close(ws);
         const rows = this.queue.batch(recipient, Math.min(50, n), s.id);
-        if (rows.length) {
-          await this.send(
-            ws,
-            "delivery",
-            recipient ? { recipient_did: body.recipient_did } : {},
-            thread,
-            rows,
-          );
-          return;
-        }
+        await this.send(
+          ws,
+          "delivery",
+          recipient ? { recipient_did: body.recipient_did } : {},
+          thread,
+          rows,
+        );
+        return;
       } else if (msg.type !== pickup + "status-request") return close(ws);
       const pending = this.queue.pendingProofs();
       await this.send(

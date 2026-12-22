@@ -25,7 +25,9 @@ exercise two independent implementations.
   for that route. A new registration requires fresh proof.
 - **Forwarding.** Anyone may post an anoncrypted forward for a registered DID (did:peer:4 matched by its short
   form). The inner JWE must name that DID among its recipients. Duplicates are queued once.
-- **Pickup.** Per account; messages are redelivered with stable ids until acknowledged.
+- **Pickup.** Per account; messages are redelivered with stable ids until acknowledged. A delivery-request on an empty queue
+  is answered with an empty delivery. Every request must have `return_route: all`, except a messages-received, which
+  has no answer. On a WebSocket only the first frame needs it.
 
 Storage: 256 `Directory` shards (`routes-v1-00` … `ff`, by the first byte of SHA-256 of the key) hold routes,
 accounts and invitations; one `Mailbox` per account holds its routes and queue.
@@ -162,7 +164,8 @@ needed) and talks to the mediator over HTTP like any client:
     keylist-query.
   - Forwarding: duplicates are queued once; a forward to a DID that isn't registered gets 404; an inner message
     not for `next` gets 400.
-  - Pickup: redelivery with stable ids; another account can't see or acknowledge the messages.
+  - Pickup: redelivery with stable ids; another account can't see or acknowledge the messages. A receipt
+    without return_route, and an empty delivery from an empty queue, over HTTPS and WebSocket.
   - Wrong keys, stale and repeated messages, proof reuse, route removal and revoked access.
   - The remote probe freezes only its own second disposable wire account. Local-only tests use
     Miniflare storage inspection to expire a challenge, exhaust budgets and simulate an upgrade.

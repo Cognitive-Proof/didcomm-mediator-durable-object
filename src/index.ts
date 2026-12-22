@@ -625,7 +625,9 @@ async function didcomm(req: Request, env: Env) {
     return status(queued === "ok" ? 202 : queued === "full" ? 429 : 404);
   }
 
-  // Everything else comes from an account holder, authenticated, and is answered on the same request.
+  // Everything else comes from an account holder, authenticated, and is answered on the same request. So it must ask
+  // for that, except a receipt: it has no answer, and Message Pickup 4.0 sends it without return_route.
+  const inline = msg.return_route === "all";
   if (
     !meta.authenticated ||
     typeof msg.from !== "string" ||
@@ -635,7 +637,7 @@ async function didcomm(req: Request, env: Env) {
     !(await resolvePeer(msg.from))?.keyAgreement.includes(
       meta.encrypted_from_kid,
     ) ||
-    msg.return_route !== "all"
+    (!inline && msg.type !== pickup + "messages-received")
   )
     return status(403);
   const sender: string = msg.from;
@@ -671,8 +673,8 @@ async function didcomm(req: Request, env: Env) {
       reply.free();
     }
   };
-  const report = (code: string, comment: string) =>
-    respond(problem, { code, comment });
+  const report = async (code: string, comment: string) =>
+    inline ? respond(problem, { code, comment }) : status(400);
 
   if (
     !fresh(msg.created_time, msg.expires_time) ||
@@ -824,13 +826,12 @@ async function didcomm(req: Request, env: Env) {
       const limit = body.limit ?? body.message_count_limit;
       if (!Number.isInteger(limit) || limit < 1) return status(400);
       const rows = await box.batch(recipient, Math.min(limit, limits.batch));
-      if (rows.length)
-        return respond(
-          pickup + "delivery",
-          recipient ? { recipient_did: body.recipient_did } : {},
-          rows,
-        );
-      break;
+      // Also with no messages: Message Pickup 4.0 wants an empty delivery then, not a status
+      return respond(
+        pickup + "delivery",
+        recipient ? { recipient_did: body.recipient_did } : {},
+        rows,
+      );
     }
     case pickup + "status-request":
       break;

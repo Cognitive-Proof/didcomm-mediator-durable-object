@@ -88,6 +88,28 @@ pub async fn check(b: &Wallet<'_>, other: &Wallet<'_>, inner: &Value, route: &st
         "the socket must survive a new Durable Object instance"
     );
     eprintln!("wire: confirmed the same socket survived a mailbox instance change");
+    // The one message is on offer to this socket, so there is nothing else to deliver
+    ws.send(Frame::Text(
+        b.pack_as_is(protocols::pickup_delivery_request(1)).into(),
+    ))
+    .await
+    .unwrap();
+    let nothing = read(&mut ws, b).await;
+    assert_eq!(nothing.type_, protocols::PICKUP_DELIVERY);
+    assert!(nothing.attachments.is_some_and(|a| a.is_empty()));
+    // A receipt without return_route leaves the socket open; this one is for no message
+    ws.send(Frame::Text(
+        b.pack_as_is(protocols::pickup_messages_received(&["none".into()]))
+            .into(),
+    ))
+    .await
+    .unwrap();
+    ws.send(Frame::Text(
+        b.pack(protocols::pickup_status_request()).into(),
+    ))
+    .await
+    .unwrap();
+    assert_eq!(read(&mut ws, b).await.type_, protocols::PICKUP_STATUS);
     ws.send(first).await.unwrap();
     closed(&mut ws).await;
     drop(ws);
