@@ -1,6 +1,7 @@
 [package]
 name="wallet-probe"
 version="0.1.0"
+license = "Apache-2.0"
 edition="2021"
 [dependencies]
 owt-didcomm = { git = "https://github.com/Cognitive-Proof/didcomm-tauri-wallet.git", rev = "b31270ea81497ca86fb83fa16c9b505506176180" }
